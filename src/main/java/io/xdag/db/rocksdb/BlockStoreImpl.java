@@ -32,6 +32,7 @@ import com.esotericsoftware.kryo.util.DefaultInstantiatorStrategy;
 import com.google.common.collect.Lists;
 import io.xdag.core.*;
 import io.xdag.db.BlockStore;
+import io.xdag.db.SnapshotManifest;
 import io.xdag.db.execption.DeserializationException;
 import io.xdag.db.execption.SerializationException;
 import io.xdag.utils.BasicUtils;
@@ -54,6 +55,7 @@ import java.math.BigInteger;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -650,6 +652,20 @@ public class BlockStoreImpl implements BlockStore {
         indexSource.put(new byte[]{SNAPSHOT_BOOT}, BytesUtils.intToBytes(1, false));
     }
 
+    @Override
+    public SnapshotManifest getBootManifest() {
+        byte[] data = indexSource.get(new byte[]{SNAPSHOT_MANIFEST});
+        return data == null ? null : SnapshotManifest.decode(data, "INDEX");
+    }
+
+    @Override
+    public void saveSnapshotBoot(SnapshotManifest manifest) {
+        indexSource.writeBatch(Map.of(
+                new byte[]{SNAPSHOT_BOOT}, BytesUtils.intToBytes(1, false),
+                new byte[]{SNAPSHOT_HEIGHT}, BytesUtils.longToBytes(manifest.getHeight(), false),
+                new byte[]{SNAPSHOT_MANIFEST}, manifest.encode()), List.of());
+    }
+
     public long getSnapshotHeight() {
         byte[] data = indexSource.get(new byte[]{SNAPSHOT_HEIGHT});
         if (data == null || data.length < 8) {
@@ -680,4 +696,3 @@ public class BlockStoreImpl implements BlockStore {
     }
 
 }
-

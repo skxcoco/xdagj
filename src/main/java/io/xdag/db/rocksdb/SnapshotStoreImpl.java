@@ -58,8 +58,10 @@ import java.util.Arrays;
 import java.util.List;
 
 import static io.xdag.config.Constants.BI_OURS;
-import static io.xdag.db.AddressStore.ADDRESS_SIZE;
+import static io.xdag.db.AddressStore.ADDRESS;
+import static io.xdag.db.AddressStore.AMOUNT_SUM;
 import static io.xdag.db.AddressStore.CURRENT_TRANSACTION_QUANTITY;
+import static io.xdag.db.AddressStore.EXECUTED_NONCE_NUM;
 import static io.xdag.db.BlockStore.*;
 import static io.xdag.utils.BasicUtils.compareAmountTo;
 
@@ -248,16 +250,21 @@ public class SnapshotStoreImpl implements SnapshotStore {
 
     @Override
     public void saveAddress(BlockStore blockStore, AddressStore addressStore, TransactionHistoryStore txHistoryStore, List<ECKeyPair> keys, long snapshotTime) {
+        long addressCount = 0;
+        UInt64 amountSum = null;
         try (RocksIterator iter = snapshotSource.getDb().newIterator()) {
             for (iter.seekToFirst(); iter.isValid(); iter.next()) {
-                if (iter.key().length < 20) {
-                    if (iter.key()[0] == ADDRESS_SIZE) {
-                        addressStore.saveAddressSize(iter.value());
-                    }
-                } else {
-                    byte[] address = iter.key(); // address = flag + accountAddress: 30(byte ADDRESS = (byte) 0x30) + fb3fb15072826ffa5f5b6c123029798a27cd0c64
-                    if (Hex.toHexString(address).startsWith("30")) {
-                        XAmount balance = XAmount.ofXAmount(UInt64.fromBytes(Bytes.wrap(iter.value())).toLong());
+                byte[] address = iter.key();
+                if (address.length == 1 && address[0] == AMOUNT_SUM) {
+                    amountSum = UInt64.fromBytes(Bytes.wrap(iter.value()));
+                } else if (address.length == 21) {
+                    if (address[0] == ADDRESS) {
+                        // XRC hashes native balances. A round trip through the nine-decimal
+                        // display amount can change a balance even when the RPC value is identical.
+                        UInt64 raw = UInt64.fromBytes(Bytes.wrap(iter.value()));
+                        addressStore.snapshotAddress(address, raw);
+                        addressCount++;
+                        XAmount balance = XAmount.ofXAmount(raw.toLong());
                         for (ECKeyPair keyPair : keys) {
                             byte[] publicKeyBytes = keyPair.getPublicKey().toBytes().toArray();
                             byte[] myAddress = HashUtils.sha256hash160(Bytes.wrap(publicKeyBytes)).toArray();
@@ -266,7 +273,6 @@ public class SnapshotStoreImpl implements SnapshotStore {
                             }
                         }
                         allBalance = allBalance.add(balance); //calculate the address balance
-                        addressStore.snapshotAddress(address, balance);
                         if (txHistoryStore != null) {
                             XdagField.FieldType fieldType = XdagField.FieldType.XDAG_FIELD_SNAPSHOT;
                             Address addr = new Address(BytesUtils.arrayToByte32(Arrays.copyOfRange(address, 1, 21)),
@@ -278,18 +284,17 @@ public class SnapshotStoreImpl implements SnapshotStore {
                             txHistory.setTimestamp(snapshotTime);
                             txHistoryStore.saveTxHistory(txHistory);
                         }
-                    } // TODO: Restore the transaction quantity for each address from the snapshot.
-                    else if (Hex.toHexString(address).startsWith("50")) {
-                        UInt64 exeTxNonceNum = UInt64.fromBytes(Bytes.wrap(iter.value())).toUInt64();
-                        byte[] TxQuantityKey = BytesUtils.merge(CURRENT_TRANSACTION_QUANTITY, BytesUtils.byte32ToArray(BytesUtils.arrayToByte32(Arrays.copyOfRange(address, 1, 21))).toArrayUnsafe());
-                        addressStore.snapshotTxQuantity(TxQuantityKey, exeTxNonceNum);
+                    } else if (address[0] == EXECUTED_NONCE_NUM) {
+                        UInt64 exeTxNonceNum = UInt64.fromBytes(Bytes.wrap(iter.value()));
+                        byte[] txQuantityKey = BytesUtils.merge(CURRENT_TRANSACTION_QUANTITY, Arrays.copyOfRange(address, 1, 21));
+                        addressStore.snapshotTxQuantity(txQuantityKey, exeTxNonceNum);
                         addressStore.snapshotExeTxNonceNum(address, exeTxNonceNum);
                     }
                 }
             }
             System.out.println("amount in address: " + allBalance.toDecimal(9, XUnit.XDAG).toPlainString());
-            //sava Address all Balance as AMOUNT_SUM
-            addressStore.saveAmountSum(allBalance);
+            addressStore.saveAddressSize(BytesUtils.longToBytes(addressCount, false));
+            addressStore.saveAmountSum(amountSum == null ? allBalance.toXAmount() : amountSum);
         }
     }
 

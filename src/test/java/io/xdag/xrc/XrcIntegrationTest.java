@@ -124,6 +124,7 @@ public class XrcIntegrationTest {
         config = new DevnetConfig();
         config.getNodeSpec().setStoreDir(root.newFolder().getAbsolutePath());
         config.getNodeSpec().setStoreBackupDir(root.newFolder().getAbsolutePath());
+        config.setWalletFilePath(root.getRoot().toPath().resolve("wallet.dat").toString());
         config.setXrcEnabled(true);
         config.setXrcActivationHeight(0);
         config.setXrcChainId(0x5846);
@@ -321,8 +322,40 @@ public class XrcIntegrationTest {
         XrcReceipt receipt = engine.getReceipt(call.getTransactionBlock().getHashLow());
         assertNotNull(receipt);
         assertFalse(receipt.isSuccess());
+        assertEquals("out of gas", receipt.getError());
+        assertEquals(100_000, receipt.getGasUsed());
         assertTrue(receipt.getFeePaid() > 0);
         assertNotEquals(digestBefore, engine.getStateDigest());
+    }
+
+    @Test
+    public void packingAfterRestartUsesRawOrphansToEnforceTheGasBudget() throws Exception {
+        OrphanBlockStoreImpl orphans = (OrphanBlockStoreImpl) kernel.getOrphanBlockStore();
+        for (int i = 1; i <= 4; i++) {
+            UInt64 nonce = UInt64.valueOf(i);
+            XrcService.Submission tx = service.deploy(key, nonce, 10_000_000, 300L, 0,
+                    Bytes.fromHexString(RETURN42_INIT).toArray());
+            connectPayloadsAndTransaction(tx);
+            orphans.addOrphan(tx.getTransactionBlock(), true, nonce, XAmount.ZERO, sender20.toArray());
+        }
+        orphans.rebuildMemoryFromDb();
+        kernel.setXrcEngine(XrcEngine.create(kernel));
+        assertEquals(List.of(1L, 2L, 3L), orphans.selectBlocks(16, Long.MAX_VALUE, true).stream()
+                .map(OrphanBlockStoreImpl.OrphanMeta::getNonce).toList());
+        assertEquals(4, orphans.selectBlocks(16, Long.MAX_VALUE, true).getFirst().getNonce());
+    }
+
+    @Test
+    public void restartAfterGasCommitRestoresEmptyBlockHeightAndDigestExactlyOnce() {
+        XrcGasMarket market = new XrcGasMarket(engine.getContractStore(), 0);
+        market.beginBlock(1);
+        market.commitBlock(new XrcBlockContext(1, market.baseFeeAt(1), XrcConstants.BLOCK_GAS_LIMIT, miner20));
+        // Simulate an interruption between gas commit and publishing the block checkpoint.
+        XrcEngine recovered = XrcEngine.create(kernel);
+        assertEquals(1, recovered.getLastAppliedHeight());
+        Bytes32 digest = recovered.getStateDigest();
+        assertNotEquals(Bytes32.ZERO, digest);
+        assertEquals(digest, XrcEngine.create(kernel).getStateDigest());
     }
 
     @Test
@@ -875,6 +908,8 @@ public class XrcIntegrationTest {
         assertTrue("a state commit failure must stop the engine instead of continuing",
                 engine.isStateCorrupted());
         assertNotNull(engine.getContractStore().getMeta(XrcContractStore.META_STATE_CORRUPTED));
+        assertEquals(-1, engine.getLastAppliedHeight());
+        assertEquals(Bytes32.ZERO, engine.getStateDigest());
     }
 
     // ------------------------------------------------------------------

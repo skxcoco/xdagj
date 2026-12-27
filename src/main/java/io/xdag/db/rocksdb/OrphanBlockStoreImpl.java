@@ -29,6 +29,9 @@ import io.xdag.Kernel;
 import io.xdag.core.*;
 import io.xdag.db.OrphanBlockStore;
 import io.xdag.utils.BytesUtils;
+import io.xdag.xrc.XrcConstants;
+import io.xdag.xrc.XrcEngine;
+import io.xdag.xrc.XrcRemark;
 
 import java.util.*;
 import java.util.concurrent.*;
@@ -355,12 +358,11 @@ public class OrphanBlockStoreImpl implements OrphanBlockStore {
             Iterator<OrphanMeta> it = mainRef.iterator();
             while (it.hasNext() && result.size() < totalRequired) {
                 OrphanMeta meta = it.next();
-                if (!budget.fits(meta)) {
+                if (!budget.tryConsume(meta)) {
                     if (!isMain) it.remove();
                     continue;
                 }
                 result.add(meta);
-                budget.consume(meta);
                 if (!isMain) it.remove();
             }
         }
@@ -373,13 +375,12 @@ public class OrphanBlockStoreImpl implements OrphanBlockStore {
             while (!candidateQueue.isEmpty() && result.size() < totalRequired && remain < 6) {
                 CandidateEntry chosen = candidateQueue.poll();
                 if (chosen == null) continue;
-                if (!budget.fits(chosen.meta)) {
+                if (!budget.tryConsume(chosen.meta)) {
                     // Do not poll the account queue: the transaction remains eligible for the
                     // next block once the block budget is free again.
                     continue;
                 }
                 result.add(chosen.meta);
-                budget.consume(chosen.meta);
                 remain++;
                 orphanInsertTimeMap.remove(Bytes.wrap(getKeyFromMeta(chosen.meta)));
                 Queue<OrphanMeta> vipQueue = vipTxMap.get(chosen.accountKey);
@@ -422,12 +423,11 @@ public class OrphanBlockStoreImpl implements OrphanBlockStore {
             while(!candidateQueue.isEmpty() && result.size() < totalRequired){
                 CandidateEntry chosen = candidateQueue.poll();
                 if (chosen == null) continue;
-                if (!budget.fits(chosen.meta)) {
+                if (!budget.tryConsume(chosen.meta)) {
                     // The transaction stays at the head of its account queue for the next block.
                     continue;
                 }
                 result.add(chosen.meta);
-                budget.consume(chosen.meta);
                 orphanInsertTimeMap.remove(Bytes.wrap(getKeyFromMeta(chosen.meta)));
                 if (chosen.type == CandidateEntry.EntryType.MTX) {
                     mtxQueue.poll();
@@ -460,98 +460,38 @@ public class OrphanBlockStoreImpl implements OrphanBlockStore {
      * the per-sender payload quota. Non-XRC blocks consume neither.
      */
     private final class PackingBudget {
-        private long remainingGas = io.xdag.xrc.XrcConstants.BLOCK_GAS_LIMIT;
-        private int remainingPayloadChunks =
-                io.xdag.xrc.XrcConstants.MAX_PAYLOAD_CHUNKS_PER_BLOCK;
+        private long remainingGas = XrcConstants.BLOCK_GAS_LIMIT;
+        private int remainingPayloadChunks = XrcConstants.MAX_PAYLOAD_CHUNKS_PER_BLOCK;
         private final Map<String, Integer> payloadChunksBySender = new HashMap<>();
 
-        private boolean fits(OrphanMeta meta) {
-            long gas = xrcGasLimit(meta);
-            if (gas > 0 && gas > remainingGas) {
-                return false;
-            }
-            int chunks = xrcPayloadChunks(meta);
-            if (chunks <= 0) {
+        private boolean tryConsume(OrphanMeta meta) {
+            if (!meta.isTx || kernel == null) {
                 return true;
             }
-            if (chunks > remainingPayloadChunks) {
+            XrcEngine engine = kernel.getXrcEngine();
+            Blockchain blockchain = kernel.getBlockchain();
+            if (engine == null || blockchain == null || !engine.isEnabled()) {
+                return true;
+            }
+            // After a restart the validation cache is cold. BlockInfo alone lacks the inputs,
+            // nonce and payload reference needed to distinguish XRC from a legacy XRC1 memo.
+            Block block = blockchain.getBlockByHash(meta.hashlow, true);
+            if (block == null || !engine.isXrcTransaction(block)) {
+                return true;
+            }
+            long gas = engine.gasLimitOf(block);
+            XrcRemark remark = XrcRemark.parse(block.getInfo().getRemark());
+            int chunks = remark.getChunkCount();
+            String sender = Hex.toHexString(meta.address);
+            int used = payloadChunksBySender.getOrDefault(sender, 0);
+            if (gas > remainingGas || chunks > remainingPayloadChunks
+                    || used + chunks > XrcConstants.MAX_PAYLOAD_CHUNKS_PER_ADDRESS) {
                 return false;
             }
-            String sender = senderKey(meta);
-            int used = payloadChunksBySender.getOrDefault(sender, 0);
-            return used <= io.xdag.xrc.XrcConstants.MAX_PAYLOAD_CHUNKS_PER_ADDRESS - chunks;
-        }
-
-        private void consume(OrphanMeta meta) {
-            long gas = xrcGasLimit(meta);
-            if (gas > 0) {
-                remainingGas = Math.max(0L, remainingGas - gas);
-            }
-            int chunks = xrcPayloadChunks(meta);
-            if (chunks > 0) {
-                remainingPayloadChunks = Math.max(0, remainingPayloadChunks - chunks);
-                payloadChunksBySender.merge(senderKey(meta), chunks, Integer::sum);
-            }
-        }
-
-        private String senderKey(OrphanMeta meta) {
-            if (meta == null || meta.address == null || !meta.isTx) {
-                return "";
-            }
-            return Hex.toHexString(meta.address);
-        }
-    }
-
-    /**
-     * Payload chunk count of an XRC transaction orphan, or zero for any other block.
-     */
-    private int xrcPayloadChunks(OrphanMeta meta) {
-        try {
-            if (meta == null || !meta.isTx || kernel == null) {
-                return 0;
-            }
-            io.xdag.xrc.XrcEngine engine = kernel.getXrcEngine();
-            Blockchain blockchain = kernel.getBlockchain();
-            if (engine == null || blockchain == null || !engine.isEnabled()) {
-                return 0;
-            }
-            Block block = blockchain.getBlockByHash(meta.hashlow, false);
-            if (block == null || block.getInfo() == null) {
-                return 0;
-            }
-            io.xdag.xrc.XrcRemark remark =
-                    io.xdag.xrc.XrcRemark.parse(block.getInfo().getRemark());
-            return remark == null ? 0 : remark.getChunkCount();
-        } catch (Throwable t) {
-            log.debug("Cannot determine the payload size of orphan {}",
-                    meta == null ? null : meta.hashlow, t);
-            return 0;
-        }
-    }
-
-    /**
-     * Gas limit of an XRC transaction orphan, or zero when the orphan is not an XRC transaction or
-     * the contract engine is not available (light nodes, disabled contracts).
-     */
-    private long xrcGasLimit(OrphanMeta meta) {
-        try {
-            if (meta == null || !meta.isTx || kernel == null) {
-                return 0L;
-            }
-            io.xdag.xrc.XrcEngine engine = kernel.getXrcEngine();
-            Blockchain blockchain = kernel.getBlockchain();
-            if (engine == null || blockchain == null || !engine.isEnabled()) {
-                return 0L;
-            }
-            Block block = blockchain.getBlockByHash(meta.hashlow, false);
-            if (block == null || !engine.isXrcTransaction(block)) {
-                return 0L;
-            }
-            return engine.gasLimitOf(block);
-        } catch (Throwable t) {
-            log.debug("Cannot determine the gas limit of orphan {}", meta == null ? null : meta.hashlow,
-                    t);
-            return 0L;
+            remainingGas -= gas;
+            remainingPayloadChunks -= chunks;
+            payloadChunksBySender.put(sender, used + chunks);
+            return true;
         }
     }
 

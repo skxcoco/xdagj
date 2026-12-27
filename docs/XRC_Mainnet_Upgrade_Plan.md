@@ -22,7 +22,8 @@
 | Network capability flag | `SMART_CONTRACT` (advertised during the handshake, to make unupgraded nodes easier to spot) |
 | Gas model | User gas bids plus a deterministic base fee (floor 100, base-fee part burned); per-main-block aggregate gas limit |
 
-**Conclusion: the whole network must complete the node upgrade before the activation height, otherwise unupgraded nodes will leave the main chain at the activation height.**
+**Coordinate the network upgrade before activation.** Wire versions 0 and 1 form separate peer
+groups immediately, not just at the activation height. Ensure upgraded miners have upgraded peers.
 
 ---
 
@@ -396,8 +397,8 @@ All lines should be completely identical except for the URL. If a divergence is 
 
 ### 10.1 Before activation (`height < H`)
 
-- You can revert to v0.8.5 at any time: set `xrc.enabled=false` or use the old binary directly;
-- The old database has no `CONTRACT` database, so reverting has no side effects.
+- For a coordinated rollback, use the v0.8.5 binary and the matching pre-upgrade database backup.
+- `xrc.enabled=false` does not restore the old wire version or enable mixed-version P2P sync.
 
 ### 10.2 After activation (`height >= H`)
 
@@ -428,14 +429,15 @@ All lines should be completely identical except for the URL. If a divergence is 
 
 | Component | v0.8.5 (old) | v1.0.0 (new) |
 |---|---|---|
-| Block sync (before activation) | ✅ | ✅ |
-| Block sync (after activation) | ❌ stops at `H-1` | ✅ |
+| Replay pre-activation history | yes | yes |
+| P2P sync between v0.8.5 and v1.0.0 (any height) | no | no |
+| Validate the XRC chain after activation | no | yes |
 | Plain transfers | ✅ | ✅ |
 | XRC deploy/call | ❌ | ✅ |
 | Existing `xdag_*` RPC methods | ✅ | ✅ |
 | RPC `xdag_xrc*` / `xdag_*Contract*` | ❌ (method not found) | ✅ |
 | CLI `xrc` | ❌ | ✅ |
-| Snapshot nodes | ✅ | ✅ (activation height > snapshot height) |
+| Snapshot nodes | legacy | [matching manifest; include CONTRACT after activation](XDAGJ_SNAPSHOT.md) |
 | Transaction history/Explorer | ✅ | ✅ (must upgrade to display contracts) |
 
 ---

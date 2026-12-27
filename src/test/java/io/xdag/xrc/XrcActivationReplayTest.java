@@ -61,6 +61,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static io.xdag.core.XdagField.FieldType.XDAG_FIELD_INPUT;
+import static io.xdag.core.XdagField.FieldType.XDAG_FIELD_OUT;
 import static io.xdag.core.XdagField.FieldType.XDAG_FIELD_OUTPUT;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -99,6 +100,7 @@ public class XrcActivationReplayTest {
         String dir = root.newFolder().getAbsolutePath();
         config.getNodeSpec().setStoreDir(dir);
         config.getNodeSpec().setStoreBackupDir(dir);
+        config.setWalletFilePath(root.getRoot().toPath().resolve("wallet.dat").toString());
         config.setXrcEnabled(true);
         config.setXrcActivationHeight(100);
         config.setXrcChainId(0x5846);
@@ -182,6 +184,54 @@ public class XrcActivationReplayTest {
     }
 
     @Test
+    public void legacyMemosPackInNonceOrderAndUnwindWithoutContractJournals() {
+        List<Block> transfers = List.of(legacyTransaction("XRC1 preactivation legacy 1", UInt64.ONE),
+                legacyTransaction("XRC1 preactivation legacy 2", UInt64.valueOf(2)),
+                legacyTransaction("ordinary preactivation memo", UInt64.valueOf(3)));
+        assertTrue(XrcRemark.parse(transfers.getFirst().getInfo().getRemark()).getChunkCount()
+                > XrcConstants.MAX_PAYLOAD_CHUNKS_PER_BLOCK);
+        for (Block tx : transfers) {
+            assertEquals(ImportResult.IMPORTED_NOT_BEST, blockchain.tryToConnect(tx));
+            XAmount fee = blockchain.getTxFee(tx);
+            assertEquals(XAmount.of(100, XUnit.MILLI_XDAG), fee);
+            kernel.getOrphanBlockStore().addOrphan(tx, true, tx.getTxNonceField().getTransactionNonce(),
+                    fee, sender20.toArray());
+        }
+
+        List<Address> packed = kernel.getOrphanBlockStore().getOrphan(3, new long[]{++nextTimestamp, 0}, true);
+        assertEquals(transfers.stream().map(Block::getHashLow).toList(),
+                packed.stream().map(Address::getAddress).toList());
+        Block main = applyMain(packed);
+        assertEquals(UInt64.valueOf(3), addressStore.getExecutedNonceNum(sender20.toArray()));
+        assertEquals(XAmount.of(2700, XUnit.MILLI_XDAG), addressStore.getBalanceByAddress(miner20.toArray()));
+        assertEquals(XAmount.of(300, XUnit.MILLI_XDAG), main.getFee());
+
+        blockchain.unSetMain(main);
+        assertFalse(engine.isStateCorrupted());
+        assertEquals(UInt64.ZERO, addressStore.getExecutedNonceNum(sender20.toArray()));
+        assertEquals(XAmount.ZERO, addressStore.getBalanceByAddress(miner20.toArray()));
+    }
+
+    @Test
+    public void legacyTransferAlreadyAdmittedCanBeAppliedAtActivation() {
+        Block tx = legacyTransaction("XRC1 invoice", UInt64.ONE);
+        assertEquals(ImportResult.IMPORTED_NOT_BEST, blockchain.tryToConnect(tx));
+        blockchain.getXdagStats().setNmain(99);
+        applyMain(List.of(new Address(tx.getHashLow(), XDAG_FIELD_OUT, false)));
+        assertFalse(engine.isStateCorrupted());
+        assertEquals(XAmount.of(900, XUnit.MILLI_XDAG), addressStore.getBalanceByAddress(miner20.toArray()));
+        assertEquals(100, engine.getLastAppliedHeight());
+    }
+
+    private Block applyMain(List<Address> refs) {
+        Block main = new Block(config, ++nextTimestamp, null, refs, true, null, null, -1, XAmount.ZERO, null);
+        main.signOut(key);
+        assertEquals(ImportResult.IMPORTED_NOT_BEST, blockchain.tryToConnect(main));
+        blockchain.setMain(main);
+        return main;
+    }
+
+    @Test
     public void testPrintableRemarkIsRejectedAtTheActivationBoundary() {
         blockchain.getXdagStats().setNmain(98);
         Block before = legacyTransaction("XRC1 invoice", UInt64.ONE);
@@ -230,10 +280,10 @@ public class XrcActivationReplayTest {
         MutableBytes32 recipient = MutableBytes32.create();
         recipient.set(8, miner20);
         List<Address> links = new ArrayList<>();
-        links.add(new Address(senderHash, XDAG_FIELD_INPUT, XAmount.of(2, XUnit.XDAG), true));
+        links.add(new Address(senderHash, XDAG_FIELD_INPUT, XAmount.of(1, XUnit.XDAG), true));
         links.add(new Address(recipient, XDAG_FIELD_OUTPUT, XAmount.of(1, XUnit.XDAG), true));
         Block tx = new Block(config, ++nextTimestamp, links, null, false, List.of(key), remark,
-                0, XAmount.of(100, XUnit.MILLI_XDAG), nonce);
+                0, XAmount.ZERO, nonce);
         tx.signOut(key);
         return tx;
     }

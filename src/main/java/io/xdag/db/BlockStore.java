@@ -45,6 +45,7 @@ public interface BlockStore extends XdagLifecycle {
     byte BLOCK_HEIGHT = (byte) 0x80;
     byte SNAPSHOT_PRESEED = (byte) 0x90;
     byte SNAPSHOT_HEIGHT = (byte) 0x91;
+    byte SNAPSHOT_MANIFEST = (byte) 0x92;
     byte TX_HISTORY = (byte) 0xa0;
     String SUM_FILE_NAME = "sums.dat";
 
@@ -106,6 +107,10 @@ public interface BlockStore extends XdagLifecycle {
     boolean isSnapshotBoot();
 
     void setSnapshotBoot();
+
+    SnapshotManifest getBootManifest();
+
+    void saveSnapshotBoot(SnapshotManifest manifest);
 
     /** Persisted height of the snapshot this node booted from (0 when unknown). */
     long getSnapshotHeight();

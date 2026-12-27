@@ -75,7 +75,7 @@ public class MinerGasPackingTest {
         when(addressStore.getExecutedNonceNum(any())).thenReturn(UInt64.ZERO);
         when(engine.isEnabled()).thenReturn(true);
         when(engine.isXrcTransaction(any())).thenReturn(true);
-        when(blockchain.getBlockByHash(any(Bytes32.class), eq(false)))
+        when(blockchain.getBlockByHash(any(Bytes32.class), eq(true)))
                 .thenAnswer(invocation -> blocks.get(invocation.getArgument(0)));
         when(engine.gasLimitOf(any(Block.class)))
                 .thenAnswer(invocation -> gasLimits.getOrDefault(
@@ -117,7 +117,7 @@ public class MinerGasPackingTest {
     }
 
     private OrphanBlockStoreImpl.OrphanMeta orphanMeta(int index, long gasLimit, long fee) {
-        return orphanMeta(index, gasLimit, fee, index, 0);
+        return orphanMeta(index, gasLimit, fee, index, 1);
     }
 
     private OrphanBlockStoreImpl.OrphanMeta orphan(int index, long gasLimit, long fee) {

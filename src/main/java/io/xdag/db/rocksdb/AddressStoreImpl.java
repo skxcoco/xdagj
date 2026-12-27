@@ -97,9 +97,8 @@ public class AddressStoreImpl implements AddressStore {
     }
 
     @Override
-    public void saveAmountSum(XAmount balanceSum) { // Fixed typo in method name
-        UInt64 u64v = balanceSum.toXAmount();
-        addressSource.put(new byte[]{AMOUNT_SUM}, u64v.toBytes().toArray());
+    public void saveAmountSum(UInt64 balanceSum) {
+        addressSource.put(new byte[]{AMOUNT_SUM}, balanceSum.toBytes().toArray());
     }
 
     public UInt64 getAddressSize() {
@@ -107,8 +106,7 @@ public class AddressStoreImpl implements AddressStore {
     }
 
     public void updateAllBalance(XAmount balance) {
-        UInt64 u64V = balance.toXAmount();
-        addressSource.put(new byte[]{AMOUNT_SUM}, u64V.toBytes().toArray());
+        saveAmountSum(balance.toXAmount());
     }
 
     // TODO: Move calculation to application layer
@@ -126,9 +124,8 @@ public class AddressStoreImpl implements AddressStore {
     }
 
     @Override
-    public void snapshotAddress(byte[] address, XAmount balance) {
-        UInt64 u64V = balance.toXAmount();
-        addressSource.put(address, u64V.toBytes().toArray());
+    public void snapshotAddress(byte[] address, UInt64 balance) {
+        addressSource.put(address, balance.toBytes().toArray());
     }
 
     @Override

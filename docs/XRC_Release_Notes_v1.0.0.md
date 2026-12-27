@@ -50,18 +50,26 @@
   calldata and init code; gas estimation reports execution failures as `-32000`.
 - The test suite uses `target/` for temporary databases and the release notes record the actual
   test count.
+- Ordinary pre-activation `XRC1` memos do not consume contract packing budgets. Snapshot imports
+  preserve native balances, and zero-valued XRC links no longer round them during execution or undo.
+  Snapshot nodes can [restart without boot arguments](XDAGJ_SNAPSHOT.md).
+- Use the same build on every node. For devnets that executed contracts on an earlier development
+  build, replay from a common pre-activation checkpoint to avoid mixing balance rules.
 
 ## Compatibility
 
 | | XDAGJ ≤ 0.8.5 | XDAGJ 1.0.0 |
 |---|---|---|
-| Block sync before activation | yes | yes |
-| Block sync after activation | no (stops at the fork height) | yes |
+| Pre-activation history replay | yes | yes |
+| Live P2P sync between 0.8.5 and 1.0.0 | no | no |
+| Validate the XRC chain after activation | no | yes |
 | Plain transfers | yes | yes |
 | XRC deploy/call | no | yes |
 | New RPC methods | method not found | yes |
 
-This release is a **consensus hard fork** activated by main-chain height. Every node and pool must
+Wire versions 0 and 1 cannot peer, even before activation. Compare old and new binaries offline
+on separate copies of the same pre-activation checkpoint. This release is a **consensus hard fork**
+activated by main-chain height. Every node and pool must
 upgrade before the activation height. See the upgrade plan for the exact schedule and runbook.
 
 ## Configuration
@@ -101,7 +109,7 @@ xdag> xrc receipt <txHash>
 
 ## Tests
 
-- 701 automated tests pass (`mvn -o test`), including:
+- 715 automated tests pass (`mvn -o test`), including:
   - the ported EVM opcode/precompile/transaction test suites;
   - XRC envelope, payload chain, address derivation and unit tests;
   - end-to-end integration: deploy, call, storage, revert, out-of-gas, reorg rollback, journal

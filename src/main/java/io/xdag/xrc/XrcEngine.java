@@ -130,7 +130,6 @@ public class XrcEngine {
         long recoveredGasHeight = this.gasMarket.initialize();
         if (recoveredGasHeight > 0) {
             appendGasDigest(recoveredGasHeight);
-            contractStore.putMeta(XrcContractStore.META_LAST_HEIGHT, longToBytes(recoveredGasHeight));
         } else {
             long lastGasHeight = this.gasMarket.lastBlockHeight();
             if (lastGasHeight > 0 && this.gasMarket.hasGasUsed(lastGasHeight)) {
@@ -141,7 +140,6 @@ public class XrcEngine {
         }
         recoverPendingJournals();
         validateSnapshotState(snapshot);
-        validateSnapshotCompatibility();
         if (stateCorrupted || contractStore.getMeta(XrcContractStore.META_STATE_CORRUPTED) != null) {
             stateCorrupted = true;
             throw new IllegalStateException(
@@ -177,33 +175,25 @@ public class XrcEngine {
      * @return the installed snapshot manifest, or {@code null} when no snapshot is installed
      */
     private SnapshotManifest prepareSnapshotState(Kernel kernel) {
-        if (kernel.getConfig().getSnapshotSpec() == null
-                || !kernel.getConfig().getSnapshotSpec().isSnapshotEnabled()) {
-            // A node that does not boot from a snapshot ignores any leftover snapshot directory.
-            return null;
+        SnapshotManifest snapshot = kernel.resolveSnapshot();
+        if (snapshot == null || blockStore.isSnapshotBoot()) {
+            // The package may have been moved or replaced since import. Only check live state.
+            return snapshot;
         }
         String storeDir = kernel.getConfig().getNodeSpec().getStoreDir();
-        SnapshotManifest snapshot = SnapshotManifest.load(storeDir);
-        if (snapshot == null) {
-            return null;
-        }
-        snapshot.requireMatches(kernel.getConfig().getSnapshotSpec(),
-                kernel.getConfig().getNetwork(), chainId);
         validateSnapshotDigest(snapshot);
-        boolean pendingBoot = kernel.getBlockStore() == null || !kernel.getBlockStore().isSnapshotBoot();
-        if (pendingBoot) {
-            long activation = getActivationHeight();
-            if (activation >= 0 && snapshot.getHeight() >= activation) {
-                SnapshotManifest.installContractDatabase(storeDir);
-            } else {
-                // XRC was not active at the snapshot height, so no contract state may exist yet.
-                try {
-                    SnapshotManifest.deleteRecursively(
-                            java.nio.file.Paths.get(storeDir, DatabaseName.CONTRACT.toString()));
-                } catch (java.io.IOException e) {
-                    throw new IllegalStateException("failed to reset the CONTRACT database before the"
-                            + " snapshot boot", e);
-                }
+        long activation = getActivationHeight();
+        if (activation >= 0 && snapshot.getHeight() >= activation) {
+            SnapshotManifest.installContractDatabase(storeDir);
+        } else {
+            if (snapshot.getXrcLastAppliedHeight() != -1) {
+                throw new IllegalStateException("pre-activation snapshot already contains CONTRACT state");
+            }
+            try {
+                SnapshotManifest.deleteRecursively(Path.of(storeDir, DatabaseName.CONTRACT.toString()));
+            } catch (java.io.IOException e) {
+                throw new IllegalStateException("failed to reset the CONTRACT database before the"
+                        + " snapshot boot", e);
             }
         }
         return snapshot;
@@ -233,6 +223,11 @@ public class XrcEngine {
         try {
             byte[] digest = new XrcContractStore(source)
                     .getMeta(XrcContractStore.META_STATE_DIGEST);
+            // --makesnapshot records the initial digest even before the first activated block.
+            if (digest == null && snapshot.getXrcLastAppliedHeight() == -1
+                    && (getActivationHeight() < 0 || snapshot.getHeight() < getActivationHeight())) {
+                digest = emptyDigest;
+            }
             if (digest == null) {
                 throw new IllegalStateException("snapshot CONTRACT database has no state digest"
                         + " but the manifest records " + expectedDigest
@@ -259,7 +254,7 @@ public class XrcEngine {
         }
         long last = getLastAppliedHeight();
         long activation = getActivationHeight();
-        boolean booted = kernel.getBlockStore() != null && kernel.getBlockStore().isSnapshotBoot();
+        boolean booted = blockStore.isSnapshotBoot();
         String expectedDigest = snapshot.getStateDigest();
         if (activation >= 0 && snapshot.getHeight() >= activation) {
             if (snapshot.getXrcLastAppliedHeight() != snapshot.getHeight()) {
@@ -281,20 +276,9 @@ public class XrcEngine {
             throw new IllegalStateException("snapshot was taken before XRC activation but the"
                     + " CONTRACT database already contains state at height " + last);
         }
-        if (expectedDigest == null) {
-            return;
-        }
-        if (last == snapshot.getHeight()) {
-            String actualDigest = org.bouncycastle.util.encoders.Hex.toHexString(
-                    getStateDigest().toArray());
-            if (!expectedDigest.equalsIgnoreCase(actualDigest)) {
-                throw new IllegalStateException("snapshot CONTRACT state digest mismatch: manifest"
-                        + " records " + expectedDigest + " but the installed database is at "
-                        + actualDigest + "; the snapshot is stale or partial");
-            }
-        } else if (last > snapshot.getHeight()) {
+        if (last > snapshot.getHeight()) {
             validateLiveDigestCheckpoint(last);
-        } else {
+        } else if (expectedDigest != null) {
             String actualDigest = org.bouncycastle.util.encoders.Hex.toHexString(
                     getStateDigest().toArray());
             if (!expectedDigest.equalsIgnoreCase(actualDigest)) {
@@ -330,27 +314,6 @@ public class XrcEngine {
                     + " but the live database is at "
                     + org.bouncycastle.util.encoders.Hex.toHexString(actual)
                     + "; the database is stale or corrupt");
-        }
-    }
-
-    /**
-     * A node that boots from a snapshot taken at or after the activation height cannot rebuild
-     * the contract state from the chain (the pre-snapshot blocks are absent). Refuse to start in
-     * that case instead of silently running with an empty contract state.
-     */
-    private void validateSnapshotCompatibility() {
-        long activation = getActivationHeight();
-        boolean snapshotEnabled = kernel.getConfig().getSnapshotSpec() != null
-                && kernel.getConfig().getSnapshotSpec().isSnapshotEnabled();
-        long snapshotHeight = kernel.getConfig().getSnapshotSpec() == null
-                ? 0
-                : kernel.getConfig().getSnapshotSpec().getSnapshotHeight();
-        if (activation >= 0 && snapshotEnabled && snapshotHeight > 0 && snapshotHeight >= activation
-                && getLastAppliedHeight() < activation) {
-            throw new IllegalStateException("XRC activation height (" + activation
-                    + ") is not after the snapshot height (" + snapshotHeight
-                    + ") and the contract state database is empty; use a snapshot taken before the"
-                    + " activation height or ship the CONTRACT database with the snapshot");
         }
     }
 
@@ -681,7 +644,6 @@ public class XrcEngine {
         long gasUsed = context.getGasUsed();
         long nextBaseFee = XrcGasMarket.nextBaseFee(context.getBaseFee(), gasUsed);
         gasMarket.commitBlock(context);
-        contractStore.putMeta(XrcContractStore.META_LAST_HEIGHT, longToBytes(height));
         appendGasDigest(height);
         prune(height);
         payloadLifecycle.sweep(blockStore, height);
@@ -712,7 +674,11 @@ public class XrcEngine {
             contractStore.putMeta(XrcContractStore.META_STATE_DIGEST, oldDigest);
             contractStore.delete(XrcContractStore.metaKey(gasDigestKey(height)));
             gasMarket.unwindBlock(height);
-            contractStore.putMeta(XrcContractStore.META_LAST_HEIGHT, longToBytes(height - 1));
+            if (height == Math.max(1, getActivationHeight())) {
+                contractStore.delete(XrcContractStore.metaKey(XrcContractStore.META_LAST_HEIGHT));
+            } else {
+                contractStore.putMeta(XrcContractStore.META_LAST_HEIGHT, longToBytes(height - 1));
+            }
         }
     }
 
@@ -729,8 +695,11 @@ public class XrcEngine {
         long nextBaseFee = gasMarket.baseFeeAt(height + 1);
         byte[] oldDigest = getStateDigest().toArray();
         byte[] newDigest = computeGasDigest(oldDigest, height, gasUsed, baseFee, nextBaseFee);
-        contractStore.put(XrcContractStore.metaKey(gasDigestKey(height)), oldDigest);
-        contractStore.putMeta(XrcContractStore.META_STATE_DIGEST, newDigest);
+        // Recovery treats the checkpoint as proof of completion. Publish all three together.
+        contractStore.writeBatch(Map.of(
+                XrcContractStore.metaKey(gasDigestKey(height)), oldDigest,
+                XrcContractStore.metaKey(XrcContractStore.META_STATE_DIGEST), newDigest,
+                XrcContractStore.metaKey(XrcContractStore.META_LAST_HEIGHT), longToBytes(height)), List.of());
     }
 
     private static byte[] computeGasDigest(byte[] oldDigest, long height, long gasUsed,
@@ -1759,12 +1728,7 @@ public class XrcEngine {
      * limit.
      */
     public long gasLimitOf(Block txBlock) {
-        try {
-            XrcEnvelope envelope = envelopeOf(txBlock);
-            return envelope == null ? 0L : envelope.getGasLimit();
-        } catch (Throwable t) {
-            return 0L;
-        }
+        return validateTransactionStructure(txBlock).getGasLimit();
     }
 
     private XrcEnvelope envelopeOf(Block txBlock) {

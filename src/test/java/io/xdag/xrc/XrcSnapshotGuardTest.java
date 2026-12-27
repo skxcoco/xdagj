@@ -26,11 +26,19 @@ package io.xdag.xrc;
 
 import io.xdag.Kernel;
 import io.xdag.Wallet;
+import io.xdag.cli.XdagCli;
 import io.xdag.config.DevnetConfig;
+import io.xdag.core.Address;
 import io.xdag.core.Block;
 import io.xdag.core.BlockInfo;
 import io.xdag.core.BlockchainImpl;
+import io.xdag.core.ImportResult;
+import io.xdag.core.XAmount;
+import io.xdag.core.XUnit;
+import io.xdag.core.XdagBlock;
+import io.xdag.core.XdagField;
 import io.xdag.crypto.SampleKeys;
+import io.xdag.crypto.keys.AddressUtils;
 import io.xdag.crypto.keys.ECKeyPair;
 import io.xdag.db.AddressStore;
 import io.xdag.db.SnapshotManifest;
@@ -41,20 +49,30 @@ import io.xdag.db.rocksdb.DatabaseName;
 import io.xdag.db.rocksdb.OrphanBlockStoreImpl;
 import io.xdag.db.rocksdb.RocksdbFactory;
 import io.xdag.db.rocksdb.RocksdbKVSource;
+import io.xdag.utils.XdagTime;
+import org.apache.tuweni.bytes.Bytes;
+import org.apache.tuweni.bytes.Bytes32;
+import org.apache.tuweni.bytes.MutableBytes32;
+import org.apache.tuweni.units.bigints.UInt64;
 import org.junit.After;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 import org.mockito.Mockito;
-import org.apache.tuweni.bytes.Bytes32;
 
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -73,7 +91,7 @@ public class XrcSnapshotGuardTest {
 
     private DevnetConfig config;
     private Path dir;
-    private DatabaseFactory dbFactory;
+    private final List<DatabaseFactory> databases = new ArrayList<>();
 
     private void prepareConfig(boolean snapshotEnabled, long snapshotHeight) {
         config = new DevnetConfig();
@@ -100,13 +118,14 @@ public class XrcSnapshotGuardTest {
 
         Kernel kernel = new Kernel(config, key);
         kernel.setWallet(wallet);
-        dbFactory = new RocksdbFactory(config);
+        DatabaseFactory dbFactory = new RocksdbFactory(config);
+        databases.add(dbFactory);
         kernel.setDbFactory(dbFactory);
 
         BlockStoreImpl blockStore = new BlockStoreImpl(
                 dbFactory.getDB(DatabaseName.INDEX),
-                dbFactory.getDB(DatabaseName.TIME),
                 dbFactory.getDB(DatabaseName.BLOCK),
+                dbFactory.getDB(DatabaseName.TIME),
                 dbFactory.getDB(DatabaseName.TXHISTORY));
         blockStore.start();
         kernel.setBlockStore(blockStore);
@@ -123,10 +142,8 @@ public class XrcSnapshotGuardTest {
     }
 
     private void closeStores() {
-        if (dbFactory != null) {
-            dbFactory.close();
-            dbFactory = null;
-        }
+        databases.forEach(DatabaseFactory::close);
+        databases.clear();
     }
 
     @After
@@ -295,6 +312,238 @@ public class XrcSnapshotGuardTest {
     }
 
     @Test
+    public void snapshotMatchesContinuousChainThroughRestartAndReorg() throws Exception {
+        Path sourceDir = root.newFolder().toPath();
+        Path restoredDir = root.newFolder().toPath();
+        Kernel continuous = openNode(root.newFolder().toPath(), false);
+        Kernel source = openNode(sourceDir, false);
+        Bytes sender = AddressUtils.toBytesAddress(key.getPublicKey());
+        Bytes miner = Bytes.fromHexString("55".repeat(20));
+        for (Kernel node : List.of(continuous, source)) {
+            node.getAddressStore().setBalanceRaw(sender.toArray(), UInt64.valueOf(1000L << 32));
+            node.getAddressStore().updateAllBalance(XAmount.of(1000, XUnit.XDAG));
+            // One native unit is invisible in the nine-decimal RPC representation.
+            node.getAddressStore().setBalanceRaw(miner.toArray(), UInt64.ONE);
+        }
+        XrcService service = new XrcService(continuous);
+        byte[] counter = Bytes.fromHexString("600a600c600039600a6000f360005460010160005500").toArray();
+        XrcService.Submission deploy = service.deploy(key, UInt64.ONE, 1_000_000,
+                continuous.getXrcEngine().getBaseFee(), 0, counter);
+        Block first = mainBlock(null, deploy, miner);
+        apply(continuous, first, deploy);
+        apply(source, first, deploy);
+        assertSameState(continuous, source, deploy, sender, miner);
+        source.getDbFactory().close();
+
+        XdagCli cli = new XdagCli();
+        cli.setConfig(source.getConfig());
+        cli.makeSnapshot(false);
+        SnapshotManifest.copyRecursively(sourceDir.resolve("SNAPSHOT"), restoredDir.resolve("SNAPSHOT"));
+        Kernel restored = openNode(restoredDir, true);
+        assertSameState(continuous, restored, deploy, sender, miner);
+        UInt64 senderBefore = restored.getAddressStore().getBalanceRaw(sender.toArray());
+
+        XrcService.Submission call = service.call(key, UInt64.valueOf(2), deploy.getContractAddress(),
+                new byte[0], 300_000, 300L, 0);
+        Block second = mainBlock(first, call, miner);
+        apply(continuous, second, call);
+        Block fork = apply(restored, second, call);
+        assertSameState(continuous, restored, call, sender, miner);
+
+        // Undo down to the snapshot boundary, then replay the same call from the block store.
+        BlockchainImpl chain = (BlockchainImpl) restored.getBlockchain();
+        chain.rollTx(fork);
+        chain.unSetMain(fork);
+        assertNull(restored.getXrcEngine().getReceipt(call.getTransactionBlock().getHashLow()));
+        assertEquals(restored.resolveSnapshot().getStateDigest(),
+                restored.getXrcEngine().getStateDigest().toUnprefixedHexString());
+        assertEquals(senderBefore, restored.getAddressStore().getBalanceRaw(sender.toArray()));
+        assertEquals(UInt64.ONE, restored.getAddressStore().getBalanceRaw(miner.toArray()));
+        chain.setMain(fork);
+        assertSameState(continuous, restored, call, sender, miner);
+        restored.getDbFactory().close();
+
+        Kernel restarted = openNode(restoredDir, false);
+        assertSameState(continuous, restarted, call, sender, miner);
+        XrcService.Submission next = service.call(key, UInt64.valueOf(3), deploy.getContractAddress(),
+                new byte[0], 300_000, 300L, 0);
+        Block third = mainBlock(second, next, miner);
+        apply(continuous, third, next);
+        apply(restarted, third, next);
+        assertSameState(continuous, restarted, next, sender, miner);
+        assertEquals(2, restarted.getXrcEngine().getStorage(deploy.getContractAddress(), Bytes32.ZERO).intValue());
+    }
+
+    private Kernel openNode(Path store, boolean restore) {
+        prepareConfig(false, 0);
+        config.setStoreDir(store.toString());
+        config.setStoreBackupDir(store.toString());
+        config.setWalletFilePath(store.resolve("wallet.dat").toString());
+        if (restore) {
+            SnapshotManifest manifest = SnapshotManifest.load(store.toString());
+            config.snapshotEnable();
+            config.setSnapshotJ(true);
+            config.setSnapshotHeight(manifest.getHeight());
+            config.setSnapshotTime(XdagTime.getEndOfEpoch(manifest.getTime()) + 1);
+        }
+        Kernel node = kernelWithStores();
+        node.setXrcEngine(XrcEngine.create(node));
+        BlockchainImpl chain = new BlockchainImpl(node);
+        node.setBlockchain(chain);
+        chain.stopCheckMain();
+        chain.getXdagTopStatus().setTopDiff(BigInteger.valueOf(Long.MAX_VALUE));
+        if (restore) {
+            node.getBlockStore().saveSnapshotBoot(node.resolveSnapshot());
+        }
+        return node;
+    }
+
+    private Block mainBlock(Block parent, XrcService.Submission submission, Bytes miner) {
+        Block tx = submission.getTransactionBlock();
+        List<Address> refs = new ArrayList<>();
+        long time = tx.getTimestamp() + 1;
+        if (parent != null) {
+            refs.add(new Address(parent.getHashLow(), XdagField.FieldType.XDAG_FIELD_OUT, false));
+            time = Math.max(time, parent.getTimestamp() + 1);
+        }
+        refs.add(new Address(tx.getHashLow(), XdagField.FieldType.XDAG_FIELD_OUT, false));
+        MutableBytes32 coinbase = MutableBytes32.create();
+        coinbase.set(8, miner);
+        refs.add(new Address(coinbase, XdagField.FieldType.XDAG_FIELD_COINBASE, XAmount.ZERO, true));
+        Block main = new Block(config, XdagTime.isEndOfEpoch(time) ? time + 1 : time, refs, true);
+        main.signOut(key);
+        return main;
+    }
+
+    private Block apply(Kernel node, Block main, XrcService.Submission submission) {
+        BlockchainImpl chain = (BlockchainImpl) node.getBlockchain();
+        for (Block payload : submission.getPayloadBlocks().reversed()) {
+            ImportResult result = chain.tryToConnect(new Block(new XdagBlock(payload.getXdagBlock().getData().toArray())));
+            assertNotEquals(result.getErrorInfo(), ImportResult.INVALID_BLOCK, result);
+        }
+        Block tx = new Block(new XdagBlock(submission.getTransactionBlock().getXdagBlock().getData().toArray()));
+        assertEquals(ImportResult.IMPORTED_NOT_BEST, chain.tryToConnect(tx));
+        Block local = new Block(new XdagBlock(main.getXdagBlock().getData().toArray()));
+        assertEquals(ImportResult.IMPORTED_NOT_BEST, chain.tryToConnect(local));
+        chain.setMain(local);
+        node.getBlockStore().saveXdagStatus(chain.getXdagStats());
+        assertTrue(node.getXrcEngine().getReceipt(tx.getHashLow()).isSuccess());
+        return local;
+    }
+
+    private void assertSameState(Kernel expected, Kernel actual, XrcService.Submission submission,
+                                 Bytes sender, Bytes miner) {
+        XrcEngine a = expected.getXrcEngine();
+        XrcEngine b = actual.getXrcEngine();
+        long height = a.getLastAppliedHeight();
+        assertFalse(b.isStateCorrupted());
+        assertEquals(height, b.getLastAppliedHeight());
+        assertEquals(expected.getBlockchain().getBlockByHeight(height).getHash(),
+                actual.getBlockchain().getBlockByHeight(height).getHash());
+        Bytes32 hash = submission.getTransactionBlock().getHashLow();
+        assertArrayEquals(a.getReceipt(hash).serialize(), b.getReceipt(hash).serialize());
+        assertEquals(a.getBaseFee(), b.getBaseFee());
+        assertEquals(a.getBurnedSupplyNative(), b.getBurnedSupplyNative());
+        assertEquals("digest at height " + height, a.getStateDigest(), b.getStateDigest());
+        assertEquals(expected.getAddressStore().getAddressSize(), actual.getAddressStore().getAddressSize());
+        assertEquals(expected.getAddressStore().getAllBalance(), actual.getAddressStore().getAllBalance());
+        for (Bytes address : List.of(sender, miner)) {
+            assertEquals(expected.getAddressStore().getBalanceRaw(address.toArray()),
+                    actual.getAddressStore().getBalanceRaw(address.toArray()));
+        }
+    }
+
+    @Test
+    public void normalRestartUsesIndexedManifestWithoutTheOriginalPackage() throws Exception {
+        prepareConfig(true, SNAPSHOT_HEIGHT);
+        String digest = "33".repeat(32);
+        writeSnapshotContract(SNAPSHOT_HEIGHT, digest, digest, "devnet", 0x5846);
+        Kernel kernel = kernelWithStores();
+        XrcEngine engine = XrcEngine.create(kernel);
+        kernel.getBlockStore().saveSnapshotBoot(kernel.resolveSnapshot());
+        BlockInfo info = new BlockInfo();
+        info.setHeight(SNAPSHOT_HEIGHT + 1);
+        Block main = Mockito.mock(Block.class);
+        Mockito.when(main.getInfo()).thenReturn(info);
+        engine.finishBlock(engine.beginBlock(main));
+        Bytes32 advanced = engine.getStateDigest();
+        closeStores();
+        SnapshotManifest.deleteRecursively(SnapshotManifest.directory(dir.toString()));
+
+        prepareConfig(false, 0);
+        Kernel reopened = kernelWithStores();
+        XrcEngine restarted = XrcEngine.create(reopened);
+        assertTrue(config.isSnapshotEnabled());
+        assertTrue(config.isSnapshotJ());
+        assertEquals(SNAPSHOT_HEIGHT, config.getSnapshotHeight());
+        assertEquals(XdagTime.getEndOfEpoch(1234567L) + 1, config.getSnapshotTime());
+        assertEquals(advanced, restarted.getStateDigest());
+        assertEquals(SNAPSHOT_HEIGHT + 1, restarted.getLastAppliedHeight());
+    }
+
+    @Test
+    public void restartRefusesConflictingBootParametersAndNetwork() {
+        prepareConfig(false, 0);
+        Kernel kernel = kernelWithStores();
+        kernel.getBlockStore().saveSnapshotBoot(new SnapshotManifest(SNAPSHOT_HEIGHT, 1234567L,
+                true, SNAPSHOT_HEIGHT, "devnet", 0x5846, null));
+        closeStores();
+
+        prepareConfig(true, SNAPSHOT_HEIGHT + 1);
+        Kernel reopened = kernelWithStores();
+        assertTrue(assertThrows(IllegalStateException.class, reopened::resolveSnapshot)
+                .getMessage().contains("height mismatch"));
+        config.setSnapshotHeight(SNAPSHOT_HEIGHT);
+        config.setSnapshotTime(42);
+        assertTrue(assertThrows(IllegalStateException.class, reopened::resolveSnapshot)
+                .getMessage().contains("time mismatch"));
+        closeStores();
+
+        prepareConfig(false, 0);
+        config.setXrcEnabled(false);
+        config.setXrcChainId(22596);
+        Kernel wrongChain = kernelWithStores();
+        assertTrue(assertThrows(IllegalStateException.class, () -> new BlockchainImpl(wrongChain))
+                .getMessage().contains("chain id mismatch"));
+    }
+
+    @Test
+    public void preActivationSnapshotCanCrossActivationAndRestart() throws Exception {
+        prepareConfig(true, SNAPSHOT_HEIGHT);
+        config.setXrcActivationHeight(SNAPSHOT_HEIGHT + 1);
+        Path snapshot = SnapshotManifest.directory(dir.toString());
+        RocksdbKVSource empty = new RocksdbKVSource("SNAPSHOT/CONTRACT");
+        empty.setConfig(config);
+        empty.init();
+        empty.close();
+        new SnapshotManifest(SNAPSHOT_HEIGHT, 1234567L, true, -1, "devnet", 0x5846,
+                "00".repeat(32)).write(snapshot);
+        Kernel kernel = kernelWithStores();
+        XrcEngine engine = XrcEngine.create(kernel);
+        assertEquals(-1, engine.getLastAppliedHeight());
+        assertEquals(Bytes32.ZERO, engine.getStateDigest());
+        kernel.getBlockStore().saveSnapshotBoot(kernel.resolveSnapshot());
+        BlockInfo info = new BlockInfo();
+        info.setHeight(SNAPSHOT_HEIGHT + 1);
+        Block main = Mockito.mock(Block.class);
+        Mockito.when(main.getInfo()).thenReturn(info);
+        engine.finishBlock(engine.beginBlock(main));
+        Bytes32 advanced = engine.getStateDigest();
+        assertNotEquals(Bytes32.ZERO, advanced);
+        closeStores();
+
+        prepareConfig(false, 0);
+        config.setXrcActivationHeight(SNAPSHOT_HEIGHT + 1);
+        XrcEngine restarted = XrcEngine.create(kernelWithStores());
+        assertEquals(advanced, restarted.getStateDigest());
+        restarted.unwindBlock(main);
+        assertEquals(-1, restarted.getLastAppliedHeight());
+        assertEquals(Bytes32.ZERO, restarted.getStateDigest());
+        restarted.finishBlock(restarted.beginBlock(main));
+        assertEquals(advanced, restarted.getStateDigest());
+    }
+
+    @Test
     public void testAdvancedLiveStateIsCheckedAgainstItsLiveCheckpoint() throws Exception {
         prepareConfig(true, SNAPSHOT_HEIGHT);
         String digest = "33".repeat(32);
@@ -303,6 +552,7 @@ public class XrcSnapshotGuardTest {
         Kernel kernel = kernelWithStores();
         XrcEngine engine = XrcEngine.create(kernel);
         kernel.getBlockStore().setSnapshotBoot();
+        kernel.getBlockStore().saveSnapshotHeight(SNAPSHOT_HEIGHT);
         BlockInfo info = new BlockInfo();
         info.setHeight(SNAPSHOT_HEIGHT + 1);
         Block mainBlock = Mockito.mock(Block.class);
@@ -320,6 +570,9 @@ public class XrcSnapshotGuardTest {
             live.close();
         }
 
+        // The previous release only persisted a marker and height. A normal restart must
+        // still check the advanced live checkpoint against the original manifest.
+        prepareConfig(false, 0);
         Kernel reopened = kernelWithStores();
         try {
             XrcEngine.create(reopened);

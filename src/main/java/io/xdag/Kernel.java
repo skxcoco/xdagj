@@ -31,6 +31,7 @@ import io.xdag.config.Config;
 import io.xdag.config.DevnetConfig;
 import io.xdag.config.MainnetConfig;
 import io.xdag.config.TestnetConfig;
+import io.xdag.config.spec.SnapshotSpec;
 import io.xdag.consensus.SyncManager;
 import io.xdag.consensus.XdagPow;
 import io.xdag.consensus.XdagSync;
@@ -74,6 +75,7 @@ public class Kernel {
     protected TransactionHistoryStore txHistoryStore;
 
     protected SnapshotStore snapshotStore;
+    private SnapshotManifest bootManifest;
     protected Blockchain blockchain;
     protected NetDB netDB;
     protected PeerClient client;
@@ -120,6 +122,50 @@ public class Kernel {
     public Kernel(Config config, ECKeyPair coinbase) {
         this.config = config;
         this.coinbase = coinbase;
+    }
+
+    /** Resolve the same snapshot for the contract engine, block index and RandomX, in that order. */
+    public SnapshotManifest resolveSnapshot() {
+        SnapshotSpec spec = config.getSnapshotSpec();
+        boolean booted = blockStore.isSnapshotBoot();
+        if (!booted && !spec.isSnapshotEnabled()) {
+            return null;
+        }
+        if (bootManifest != null) {
+            return bootManifest;
+        }
+        SnapshotManifest manifest = booted ? blockStore.getBootManifest() : null;
+        if (manifest == null) {
+            // Older INDEX databases only recorded the boot marker and height.
+            manifest = SnapshotManifest.load(config.getNodeSpec().getStoreDir());
+        }
+        if (manifest == null) {
+            throw new IllegalStateException("missing snapshot manifest; restore the original snapshot package");
+        }
+        if (booted) {
+            long height = blockStore.getSnapshotHeight();
+            if (height != manifest.getHeight() && (height != 0 || !spec.isSnapshotEnabled())) {
+                throw new IllegalStateException("snapshot height mismatch: INDEX records " + height
+                        + " but the boot manifest records " + manifest.getHeight());
+            }
+            if (!spec.isSnapshotEnabled()) {
+                spec.setSnapshotHeight(height);
+                spec.setSnapshotJ(manifest.isSnapshotJ());
+                spec.setSnapshotTime(XdagTime.getEndOfEpoch(manifest.getTime()) + 1);
+                spec.snapshotEnable();
+            }
+        }
+        manifest.requireMatches(spec, config.getNetwork(),
+                config.getXrcSpec() == null ? 0 : config.getXrcSpec().getXrcChainId());
+        if (spec.isSnapshotJ() != manifest.isSnapshotJ()) {
+            throw new IllegalStateException("snapshot mode mismatch with boot manifest");
+        }
+        if (spec.getSnapshotTime() != manifest.getTime()
+                && spec.getSnapshotTime() != XdagTime.getEndOfEpoch(manifest.getTime()) + 1) {
+            throw new IllegalStateException("snapshot time mismatch with boot manifest");
+        }
+        bootManifest = manifest;
+        return manifest;
     }
 
     /**
@@ -194,20 +240,19 @@ public class Kernel {
         // Initialize RandomX based on snapshot configuration
         if (config.getSnapshotSpec().isSnapshotJ()) {
             randomx.randomXLoadingSnapshotJ();
-            blockStore.setSnapshotBoot();
-            blockStore.saveSnapshotHeight(config.getSnapshotSpec().getSnapshotHeight());
         } else {
             if (config.getSnapshotSpec().isSnapshotEnabled() && !blockStore.isSnapshotBoot()) {
                 System.out.println("pre seed:" + Bytes.wrap(blockchain.getPreSeed()).toHexString());
                 randomx.randomXLoadingSnapshot(blockchain.getPreSeed(), 0);
-                blockStore.setSnapshotBoot();
-                blockStore.saveSnapshotHeight(config.getSnapshotSpec().getSnapshotHeight());
             } else if (config.getSnapshotSpec().isSnapshotEnabled() && blockStore.isSnapshotBoot()) {
                 System.out.println("pre seed:" + Bytes.wrap(blockchain.getPreSeed()).toHexString());
                 randomx.randomXLoadingForkTimeSnapshot(blockchain.getPreSeed(), 0);
             } else {
                 randomx.randomXLoadingForkTime();
             }
+        }
+        if (bootManifest != null && blockStore.getBootManifest() == null) {
+            blockStore.saveSnapshotBoot(bootManifest);
         }
 
         // Set initial state based on network type

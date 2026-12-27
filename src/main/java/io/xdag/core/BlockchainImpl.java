@@ -74,6 +74,8 @@ import org.bouncycastle.util.encoders.Hex;
 import java.math.BigInteger;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.*;
 
@@ -139,8 +141,6 @@ public class BlockchainImpl implements Blockchain {
 
     // Snapshot related fields
     private final long snapshotHeight;
-    private SnapshotStore snapshotStore;
-    private SnapshotStore snapshotAddressStore;
     private final XdagExtStats xdagExtStats;
 
     // roll back transaction
@@ -176,41 +176,10 @@ public class BlockchainImpl implements Blockchain {
         this.orphanBlockStore = kernel.getOrphanBlockStore();
         this.txHistoryStore = kernel.getTxHistoryStore();
         this.xrcEngine = kernel.getXrcEngine();
+        SnapshotManifest manifest = kernel.resolveSnapshot();
         snapshotHeight = kernel.getConfig().getSnapshotSpec().getSnapshotHeight();
 
-        // The snapshot boot flag is persisted in the INDEX database. The configuration must agree
-        // with the persisted state, otherwise the node would silently run on a different chain.
-        if (blockStore.isSnapshotBoot()) {
-            long persistedHeight = blockStore.getSnapshotHeight();
-            if (!kernel.getConfig().getSnapshotSpec().isSnapshotEnabled()) {
-                throw new IllegalStateException("this database was booted from a snapshot but"
-                        + " snapshots are disabled in the configuration; refusing to start");
-            }
-            if (persistedHeight > 0 && persistedHeight != snapshotHeight) {
-                throw new IllegalStateException("this database was booted from the snapshot at height "
-                        + persistedHeight + " but the configuration requests height " + snapshotHeight
-                        + "; refusing to start on an inconsistent database");
-            }
-        }
-
-        // Initialize snapshot if enabled
-        if (kernel.getConfig().getSnapshotSpec().isSnapshotEnabled()
-                && kernel.getConfig().getSnapshotSpec().getSnapshotHeight() > 0
-                && !blockStore.isSnapshotBoot()) {
-
-            // A pending snapshot boot must come from a complete, matching snapshot package.
-            SnapshotManifest manifest = SnapshotManifest.load(
-                    kernel.getConfig().getNodeSpec().getStoreDir());
-            if (manifest == null) {
-                throw new IllegalStateException("snapshots are enabled and no snapshot is booted yet,"
-                        + " but no snapshot manifest exists under the store directory");
-            }
-            int expectedChainId = kernel.getConfig().getXrcSpec() == null
-                    ? 0
-                    : kernel.getConfig().getXrcSpec().getXrcChainId();
-            manifest.requireMatches(kernel.getConfig().getSnapshotSpec(),
-                    kernel.getConfig().getNetwork(), expectedChainId);
-
+        if (manifest != null && !blockStore.isSnapshotBoot()) {
             this.xdagStats = new XdagStats();
             this.xdagTopStatus = new XdagTopStatus();
 
@@ -238,6 +207,17 @@ public class BlockchainImpl implements Blockchain {
             this.xdagTopStatus = Objects.requireNonNullElseGet(storedTopStatus, XdagTopStatus::new);
 
             Block lastBlock = getBlockByHeight(xdagStats.nmain);
+            if (manifest != null) {
+                if (lastBlock == null || xdagStats.nmain < snapshotHeight) {
+                    throw new IllegalStateException("live block index is missing or behind the snapshot height "
+                            + snapshotHeight);
+                }
+                if (xrcEngine != null && xrcEngine.isActivated(xdagStats.nmain)
+                        && xrcEngine.getLastAppliedHeight() != xdagStats.nmain) {
+                    throw new IllegalStateException("live CONTRACT height " + xrcEngine.getLastAppliedHeight()
+                            + " does not match the main chain height " + xdagStats.nmain);
+                }
+            }
             if (lastBlock != null) {
                 xdagStats.setMaxdifficulty(lastBlock.getInfo().getDifficulty());
                 xdagStats.setDifficulty(lastBlock.getInfo().getDifficulty());
@@ -273,20 +253,41 @@ public class BlockchainImpl implements Blockchain {
         long start = System.currentTimeMillis();
         System.out.println("init snapshot...");
 
+        // RocksDB would otherwise create a new, empty database for a missing package member.
+        Path snapshot = SnapshotManifest.directory(kernel.getConfig().getNodeSpec().getStoreDir());
+        for (String name : List.of("ADDRESS", "BLOCKS")) {
+            if (!Files.isRegularFile(snapshot.resolve(name).resolve("CURRENT"))) {
+                throw new IllegalStateException("missing snapshot " + name + " database");
+            }
+        }
+
         // Initialize address snapshot store
         RocksdbKVSource snapshotAddressSource = new RocksdbKVSource("SNAPSHOT/ADDRESS");
-        snapshotAddressStore = new SnapshotStoreImpl(snapshotAddressSource);
+        SnapshotStore snapshotAddressStore = new SnapshotStoreImpl(snapshotAddressSource);
         snapshotAddressSource.setConfig(kernel.getConfig());
         snapshotAddressSource.init();
-        snapshotAddressStore.saveAddress(this.blockStore, this.addressStore, this.txHistoryStore, kernel.getWallet().getAccounts(), kernel.getConfig().getSnapshotSpec().getSnapshotTime());
+        try {
+            snapshotAddressStore.saveAddress(blockStore, addressStore, txHistoryStore,
+                    wallet.getAccounts(), kernel.getConfig().getSnapshotSpec().getSnapshotTime());
+        } finally {
+            snapshotAddressSource.close();
+        }
 
         // Initialize block snapshot store
         RocksdbKVSource snapshotSource = new RocksdbKVSource("SNAPSHOT/BLOCKS");
-        snapshotStore = new SnapshotStoreImpl(snapshotSource);
+        SnapshotStore snapshotStore = new SnapshotStoreImpl(snapshotSource);
         snapshotSource.setConfig(kernel.getConfig());
         snapshotStore.init();
-        snapshotStore.saveSnapshotToIndex(this.blockStore, this.txHistoryStore, kernel.getWallet().getAccounts(), kernel.getConfig().getSnapshotSpec().getSnapshotTime());
+        try {
+            snapshotStore.saveSnapshotToIndex(blockStore, txHistoryStore,
+                    wallet.getAccounts(), kernel.getConfig().getSnapshotSpec().getSnapshotTime());
+        } finally {
+            snapshotSource.close();
+        }
         Block lastBlock = blockStore.getBlockByHeight(snapshotHeight);
+        if (lastBlock == null) {
+            throw new IllegalStateException("missing snapshot main block at height " + snapshotHeight);
+        }
 
         // Initialize stats
         xdagStats.balance = snapshotStore.getOurBalance();
@@ -751,6 +752,13 @@ public class BlockchainImpl implements Blockchain {
         for (Address link : links) {
             if (!link.isAddress && !link.getType().equals(XDAG_FIELD_IN)) {
                 Block txBlock = getBlockByHash(link.getAddress(), true);
+                if (txBlock == null) {
+                    Block indexed = getBlockByHash(link.getAddress(), false);
+                    if (indexed != null && indexed.getInfo().isSnapshot()) {
+                        continue;
+                    }
+                    failMissingReference(block, link);
+                }
                 if (block.getHashLow().equals(mBlockTx.get(link.addressHash)) || (txBlock.getInfo().getRef() != null && equalBytes(txBlock.getInfo().getRef(), block.getHashLow().toArray()))) {
                     if ((txBlock.getInfo().flags & BI_MAIN_CHAIN) == 0) {
                         rollTxList.add(txBlock);
@@ -829,7 +837,7 @@ public class BlockchainImpl implements Blockchain {
     }
 
     /**
-     * Whether a block commits an XRC contract operation (its REMARK starts with the XRC magic).
+     * Whether a block commits a structurally valid XRC contract operation.
      */
     public boolean isXrcTx(Block block) {
         if (block == null || block.getInfo() == null) {
@@ -1208,7 +1216,7 @@ public class BlockchainImpl implements Blockchain {
      */
     private void failMissingReference(Block parent, Address link) {
         String message = "Missing referenced block " + link.getAddress().toHexString()
-                + " while applying " + parent.getHashLow().toHexString();
+                + " while processing " + parent.getHashLow().toHexString();
         if (xrcEngine != null) {
             xrcEngine.markIntegrityFailure(message);
         }
@@ -1325,6 +1333,7 @@ public class BlockchainImpl implements Blockchain {
 
         // Actual amount processing
         XAmount blockGas = XAmount.ZERO;
+        boolean contractTx = hasContractLinks(block);
         for (Address link : links) {
             MutableBytes32 linkAddress = link.addressHash;
             if (!link.isAddress) {
@@ -1337,9 +1346,13 @@ public class BlockchainImpl implements Blockchain {
                 }
             } else {
                 if (link.getType() == XDAG_FIELD_INPUT) {
-                    subtractAmount(BasicUtils.hash2byte(linkAddress), link.getAmount(), block);
+                    // The zero-value XRC links carry the nonce only. Even a debit of zero
+                    // through XAmount would round the native balance before it is journaled.
+                    if (!contractTx) {
+                        subtractAmount(BasicUtils.hash2byte(linkAddress), link.getAmount(), block);
+                    }
                     processNonceAfterTransactionExecution(link);
-                } else if (link.getType() == XDAG_FIELD_OUTPUT) {
+                } else if (!contractTx && link.getType() == XDAG_FIELD_OUTPUT) {
                     addAmount(BasicUtils.hash2byte(linkAddress), link.getAmount().subtract(outPutLimit(block)), block);
                     blockGas = blockGas.add(outPutLimit(block));
                 }
@@ -1352,7 +1365,7 @@ public class BlockchainImpl implements Blockchain {
 
         // Smart contract execution: only transaction blocks that are being applied by a main
         // block reach this point exactly once (the BI_MAIN_REF guard above prevents replays).
-        if (xrcEngine != null && mainBlock != null && isTxBlock(block)) {
+        if (contractTx && mainBlock != null) {
             XrcExecutionResult xrcResult = xrcEngine.apply(block, mainBlock, xrcContext);
             if (xrcResult != null) {
                 log.debug("XRC tx {} executed: success={}, gasUsed={}, contract={}",
@@ -1387,7 +1400,6 @@ public class BlockchainImpl implements Blockchain {
         }
     }
 
-    // TODO: unapply block which in snapshot
     public void unApplyBlock(Block block, boolean flag) {
         if((block.getInfo().flags & BI_MAIN_REF) == 0 || block.getInfo().getRef() == null) {
             return;
@@ -1396,7 +1408,8 @@ public class BlockchainImpl implements Blockchain {
         Collections.reverse(links); // must be reverse
         if ((block.getInfo().flags & BI_APPLIED) != 0) {
             // Undo contract state before the ledger movements are reverted below.
-            if (xrcEngine != null) {
+            boolean contractTx = hasContractLinks(block);
+            if (contractTx) {
                 xrcEngine.revert(block);
             }
             // TX block created by wallet or pool will not set fee = minGas, set here
@@ -1420,13 +1433,15 @@ public class BlockchainImpl implements Blockchain {
                     }
                 } else {
                     if (link.getType() == XDAG_FIELD_INPUT) {
-                        addAmount(BasicUtils.hash2byte(link.getAddress()), link.getAmount(), block);
+                        if (!contractTx) {
+                            addAmount(BasicUtils.hash2byte(link.getAddress()), link.getAmount(), block);
+                        }
                         byte[] address = BytesUtils.byte32ToArray(link.getAddress()).toArray();
                         UInt64 exeNonce = addressStore.getExecutedNonceNum(address);
                         addressStore.updateExcutedNonceNum(address, false);
                         addressStore.updateTxQuantity(address, exeNonce.subtract(UInt64.ONE));
                         log.info("current nonce subtract one");
-                    } else if (link.getType() == XDAG_FIELD_OUTPUT) {
+                    } else if (!contractTx && link.getType() == XDAG_FIELD_OUTPUT) {
                         // Mirror applyBlock exactly: every OUTPUT link is credited
                         // (amount - outPutLimit). Using outPutLimit (instead of fee/outputs)
                         // keeps apply/unapply symmetric when a transaction references
@@ -1467,21 +1482,26 @@ public class BlockchainImpl implements Blockchain {
         for (Address link : links) {
             if (!link.isAddress) {
                 Block ref = getBlockByHash(link.getAddress(), false);
-                XAmount fee;
+                if (ref == null) {
+                    failMissingReference(block, link);
+                }
+                // Snapshot ancestors are final and have no raw block in the live store.
+                if (ref.getInfo().isSnapshot()) {
+                    continue;
+                }
+                XAmount fee = ref.getFee();
+                ref = getBlockByHash(link.getAddress(), true);
+                if (ref == null) {
+                    failMissingReference(block, link);
+                }
+                ref.getInfo().setFee(fee);
                 // Even if mainBlock duplicate links the TX_block which other mainBlock handled, we can check if this TX ref is this mainBlock
                 if (ref.getInfo().getRef() != null
                         && equalBytes(ref.getInfo().getRef(), block.getHashLow().toArray())
                         && ((ref.getInfo().flags & BI_MAIN_REF) != 0)) {
-//                    addAndAccept(block, unApplyBlock(getBlockByHash(ref.getHashLow(), true)));
-                    fee = ref.getFee();
-                    ref = getBlockByHash(ref.getHashLow(), true);
-                    ref.getInfo().setFee(fee);
                     unApplyBlock(ref, false);
                 }
                 // Remove the flag that was set for the transaction block with the nonce error, and restore it to the Pending state.
-                fee = ref.getFee();
-                ref = getBlockByHash(ref.getHashLow(), true);
-                ref.getInfo().setFee(fee);
                 if (isTxBlock(ref) && ref.getInfo().getRef() == null && (ref.getInfo().flags & BI_MAIN_REF) != 0) {
                     updateBlockFlag(ref, BI_MAIN_REF, false);
                 }
@@ -1523,8 +1543,8 @@ public class BlockchainImpl implements Blockchain {
                         block.getHashLow().toHexString(), e);
                 return;
             }
-            if (mainBlockFee.compareTo(XAmount.ZERO) < 0) {// normal mainBlock will not go into this
-                // The block was not applied (duplicate or rejected); do not advance the gas market.
+            if (mainBlockFee.isNegative() || (xrcContext != null && xrcEngine.isStateCorrupted())) {
+                // Never publish a gas checkpoint for a rejected or partially applied block.
                 if (xrcContext != null) {
                     xrcEngine.abortBlock(xrcContext);
                 }
@@ -2195,6 +2215,13 @@ public class BlockchainImpl implements Blockchain {
             log.warn("Failed to promote XRC payload chain for {}", txBlock.getHashLow().toHexString(), t);
             return false;
         }
+    }
+
+    // A fee-paying legacy memo may be mined after activation. Check the admitted link shape,
+    // not payload availability: loss of an admitted payload must still fail in the engine.
+    private boolean hasContractLinks(Block block) {
+        return xrcEngine != null && isAccountTx(block) && hasZeroLedgerAmounts(block)
+                && XrcRemark.parse(block.getInfo().getRemark()) != null;
     }
 
     /**

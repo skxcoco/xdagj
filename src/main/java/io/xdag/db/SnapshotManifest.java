@@ -27,9 +27,9 @@ package io.xdag.db;
 import io.xdag.Network;
 import io.xdag.config.spec.SnapshotSpec;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -129,10 +129,18 @@ public final class SnapshotManifest {
                     + " has no complete manifest; the snapshot is partial or was not produced by"
                     + " this version; recreate it before starting the node");
         }
-        Properties properties = new Properties();
-        try (InputStream in = Files.newInputStream(file)) {
-            properties.load(in);
+        try {
+            return decode(Files.readAllBytes(file), file.toString());
         } catch (IOException e) {
+            throw new IllegalStateException("cannot read snapshot manifest " + file, e);
+        }
+    }
+
+    public static SnapshotManifest decode(byte[] data, String file) {
+        Properties properties = new Properties();
+        try {
+            properties.load(new ByteArrayInputStream(data));
+        } catch (IOException | IllegalArgumentException e) {
             throw new IllegalStateException("cannot read snapshot manifest " + file, e);
         }
         if (!VERSION.equals(properties.getProperty("version"))) {
@@ -154,10 +162,14 @@ public final class SnapshotManifest {
             if (network != null && Network.of(network) == null) {
                 throw new IllegalArgumentException("unknown network in snapshot manifest: " + network);
             }
+            String mode = properties.getProperty("snapshotJ");
+            if (!"true".equals(mode) && !"false".equals(mode)) {
+                throw new IllegalArgumentException("invalid snapshotJ in snapshot manifest");
+            }
             return new SnapshotManifest(
                     Long.parseLong(properties.getProperty("height")),
                     Long.parseLong(properties.getProperty("time")),
-                    Boolean.parseBoolean(properties.getProperty("snapshotJ")),
+                    Boolean.parseBoolean(mode),
                     Long.parseLong(properties.getProperty("xrcLastAppliedHeight")),
                     network, chainId, stateDigest);
         } catch (RuntimeException e) {
@@ -203,6 +215,10 @@ public final class SnapshotManifest {
 
     /** Writes the manifest into {@code snapshotDir}; called only after all data was copied. */
     public void write(Path snapshotDir) throws IOException {
+        Files.write(snapshotDir.resolve(FILE_NAME), encode());
+    }
+
+    public byte[] encode() {
         Properties properties = new Properties();
         properties.setProperty("version", VERSION);
         properties.setProperty("height", Long.toString(height));
@@ -219,10 +235,13 @@ public final class SnapshotManifest {
             properties.setProperty("stateDigest", stateDigest);
         }
         properties.setProperty("complete", "true");
-        Path file = snapshotDir.resolve(FILE_NAME);
-        try (OutputStream out = Files.newOutputStream(file)) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try {
             properties.store(out, "XDAGJ snapshot manifest");
+        } catch (IOException e) {
+            throw new IllegalStateException("cannot encode snapshot manifest", e);
         }
+        return out.toByteArray();
     }
 
     /**
