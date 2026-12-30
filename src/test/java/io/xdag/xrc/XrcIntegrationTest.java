@@ -48,6 +48,7 @@ import io.xdag.db.rocksdb.DatabaseName;
 import io.xdag.db.rocksdb.KVSource;
 import io.xdag.db.rocksdb.OrphanBlockStoreImpl;
 import io.xdag.db.rocksdb.RocksdbFactory;
+import io.xdag.rpc.api.impl.XdagApiImpl;
 import io.xdag.utils.XdagTime;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.tuweni.bytes.Bytes;
@@ -78,6 +79,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -343,6 +345,132 @@ public class XrcIntegrationTest {
         assertEquals(List.of(1L, 2L, 3L), orphans.selectBlocks(16, Long.MAX_VALUE, true).stream()
                 .map(OrphanBlockStoreImpl.OrphanMeta::getNonce).toList());
         assertEquals(4, orphans.selectBlocks(16, Long.MAX_VALUE, true).getFirst().getNonce());
+    }
+
+    @Test
+    public void packingRepricesPendingTipsAfterBaseFeeChanges() throws Exception {
+        OrphanBlockStoreImpl orphans = (OrphanBlockStoreImpl) kernel.getOrphanBlockStore();
+        ECKeyPair second = ECKeyPair.fromPrivateKey(SampleKeys.SRIVATE_KEY2);
+        Bytes sender2 = AddressUtils.toBytesAddress(second.getPublicKey());
+        addressStore.setBalanceRaw(sender2.toArray(), UInt64.valueOf(1000L << 32));
+        XrcService.Submission a = service.call(key, UInt64.ONE, miner20, new byte[0], 1_000_000, 800, 0);
+        XrcService.Submission b = service.call(second, UInt64.ONE, miner20, new byte[0], 10_000_000, 255, 0);
+        connectPayloadsAndTransaction(a);
+        connectPayloadsAndTransaction(b);
+        for (XrcService.Submission tx : List.of(a, b)) {
+            Block block = tx.getTransactionBlock();
+            orphans.addOrphan(block, true, UInt64.ONE, engine.gasBid(block), tx.getEnvelope().getSender().toArray());
+        }
+        assertTrue(engine.gasBid(a.getTransactionBlock()).greaterThan(engine.gasBid(b.getTransactionBlock())));
+        Block empty = new Block(config, ++nextTimestamp, List.of(), true);
+        empty.getInfo().setHeight(1);
+        engine.finishBlock(engine.beginBlock(empty));
+        assertTrue(engine.gasBid(b.getTransactionBlock()).greaterThan(engine.gasBid(a.getTransactionBlock())));
+        assertEquals(b.getTransactionBlock().getHashLow(), orphans.selectBlocks(1, Long.MAX_VALUE, true)
+                .getFirst().getHashlow());
+    }
+
+    @Test
+    public void packingDefersLinkBlockWhenItsChildrenExceedRemainingGas() throws Exception {
+        OrphanBlockStoreImpl orphans = (OrphanBlockStoreImpl) kernel.getOrphanBlockStore();
+        List<Address> refs = new ArrayList<>();
+        for (int i = 1; i <= 3; i++) {
+            XrcService.Submission tx = service.call(key, UInt64.valueOf(i), miner20, new byte[0], 10_000_000, 201, 0);
+            connectPayloadsAndTransaction(tx);
+            refs.add(new Address(tx.getTransactionBlock().getHashLow(), XDAG_FIELD_OUT, false));
+        }
+        Block link = new Block(config, XdagTime.getCurrentTimestamp() + 1, refs, false);
+        link.signOut(key);
+        assertEquals(ImportResult.IMPORTED_NOT_BEST, blockchain.tryToConnect(link));
+        orphans.addOrphan(link, false, UInt64.ZERO, XAmount.ZERO, null);
+
+        ECKeyPair second = ECKeyPair.fromPrivateKey(SampleKeys.SRIVATE_KEY2);
+        Bytes sender2 = AddressUtils.toBytesAddress(second.getPublicKey());
+        addressStore.setBalanceRaw(sender2.toArray(), UInt64.valueOf(1000L << 32));
+        XrcService.Submission direct = service.call(second, UInt64.ONE, miner20, new byte[0], 1_000_000, 800, 0);
+        connectPayloadsAndTransaction(direct);
+        Block tx = direct.getTransactionBlock();
+        orphans.addOrphan(tx, true, UInt64.ONE, engine.gasBid(tx), sender2.toArray());
+        assertEquals(List.of(tx.getHashLow()), orphans.selectBlocks(16, Long.MAX_VALUE, true).stream()
+                .map(OrphanBlockStoreImpl.OrphanMeta::getHashlow).toList());
+        assertEquals(link.getHashLow(), orphans.selectBlocks(16, Long.MAX_VALUE, true).getFirst().getHashlow());
+    }
+
+    @Test
+    public void restartAfterRevertRecoversGasForTheWholeBlock() throws Exception {
+        XrcService.Submission deploy = service.deploy(key, UInt64.ONE, 1_000_000, 0,
+                Bytes.fromHexString(REVERT_INIT).toArray());
+        XrcService.Submission call = service.call(key, UInt64.valueOf(2), deploy.getContractAddress(),
+                new byte[0], 300_000, 0);
+        connectPayloadsAndTransaction(deploy);
+        connectPayloadsAndTransaction(call);
+        Block main = new Block(config, ++nextTimestamp, List.of(), true);
+        main.getInfo().setHeight(1);
+        XrcBlockContext context = engine.beginBlock(main);
+        XrcExecutionResult first = engine.apply(deploy.getTransactionBlock(), main, context);
+        XrcExecutionResult second = engine.apply(call.getTransactionBlock(), main, context);
+        assertTrue(first.isSuccess());
+        assertFalse(second.isSuccess());
+        assertTrue(second.getGasUsed() > 0);
+
+        // Restart after the second settlement, before finishBlock writes the final gas record.
+        XrcEngine restarted = XrcEngine.create(kernel);
+        assertEquals(first.getGasUsed() + second.getGasUsed(), restarted.getLastBlockGasUsed());
+        assertEquals(XrcGasMarket.nextBaseFee(context.getBaseFee(), context.getGasUsed()), restarted.getBaseFee());
+        assertEquals(restarted.getStateDigest(), XrcEngine.create(kernel).getStateDigest());
+    }
+
+    @Test
+    public void restartUndoesInterruptedAddressWriteBeforeFinalizingGas() throws Exception {
+        connectAndApply(service.deploy(key, UInt64.ONE, 1_000_000, 0, Bytes.fromHexString(RETURN42_INIT).toArray()));
+        UInt64 before = addressStore.getBalanceRaw(sender20.toArray());
+        new XrcGasMarket(engine.getContractStore(), 0).beginBlock(2);
+        Bytes32 tx = Bytes32.fromHexString("0x" + "12".repeat(32));
+        XrcJournal journal = new XrcJournal(tx.toArray(), new byte[32], 2, engine.getStateDigest().toArray(),
+                new byte[32], List.of(XrcJournal.Entry.balance(sender20.toArray(), before.toBytes().toArray())));
+        engine.getContractStore().put(XrcContractStore.journalKey(tx), journal.serialize());
+        addressStore.setBalanceRaw(sender20.toArray(), UInt64.ONE);
+
+        XrcEngine restarted = XrcEngine.create(kernel);
+        assertEquals(before, addressStore.getBalanceRaw(sender20.toArray()));
+        assertNull(restarted.getContractStore().get(XrcContractStore.journalKey(tx)));
+        assertEquals(2, restarted.getLastAppliedHeight());
+        assertEquals(restarted.getStateDigest(), XrcEngine.create(kernel).getStateDigest());
+    }
+
+    @Test
+    public void reorgRestoresNativeAmountSumAndRemovesNewBalanceRows() throws Exception {
+        UInt64 before = UInt64.valueOf((1000L << 32) + 1);
+        addressStore.setBalanceRaw(sender20.toArray(), before);
+        addressStore.saveAmountSum(before);
+        UInt64 size = addressStore.getAddressSize();
+        XrcService.Submission deploy = service.deploy(key, UInt64.ONE, 1_000_000, 400L, 3L,
+                Bytes.fromHexString(RETURN42_INIT).toArray());
+        Block main = connectAndApply(deploy);
+        assertTrue(engine.getReceipt(deploy.getTransactionBlock().getHashLow()).isSuccess());
+        assertEquals(UInt64.valueOf(3), addressStore.getBalanceRaw(deploy.getContractAddress().toArray()));
+        long debit = engine.getBurnedSupplyNative() + engine.getStorageDepositPool();
+        assertEquals(before.subtract(UInt64.valueOf(debit)), addressStore.getAmountSumRaw());
+
+        blockchain.unSetMain(main);
+        assertNull(addressStore.getBalanceRaw(deploy.getContractAddress().toArray()));
+        assertNull(addressStore.getBalanceRaw(miner20.toArray()));
+        assertEquals(size, addressStore.getAddressSize());
+        assertEquals(before, addressStore.getAmountSumRaw());
+    }
+
+    @Test
+    public void deploymentEstimateRunsInitCodeWithoutPersistingIt() throws Exception {
+        connectAndApply(service.deploy(key, UInt64.ONE, 1_000_000, 0, Bytes.fromHexString(RETURN42_INIT).toArray()));
+        Bytes32 before = engine.getStateDigest();
+        XdagApiImpl api = new XdagApiImpl(kernel);
+        long estimate = Long.parseLong(api.xdag_estimateContractGas(sender20.toHexString(), null, STORAGE_INIT, "0"));
+        XrcService.Submission deployment = service.deploy(key, UInt64.valueOf(2), estimate, 0,
+                Bytes.fromHexString(STORAGE_INIT).toArray());
+        assertEquals(before, engine.getStateDigest());
+        assertEquals(Bytes.EMPTY, engine.getCode(deployment.getContractAddress()));
+        connectAndApply(deployment);
+        assertTrue(engine.getReceipt(deployment.getTransactionBlock().getHashLow()).isSuccess());
     }
 
     @Test
@@ -691,7 +819,7 @@ public class XrcIntegrationTest {
     @Test
     public void testDeployBundledErc20AndQueryIt() throws Exception {
         // the bundled ERC20 creation code is 6.4 KB: it exercises a 16 block payload chain
-        File erc20 = new File("src/test/resources/solidity/erc20.con");
+        File erc20 = new File(System.getProperty("basedir", "."), "src/test/resources/solidity/erc20.con");
         String creationCode = Files.readString(erc20.toPath(), StandardCharsets.UTF_8).trim();
         assertTrue("erc20.con fixture missing", creationCode.length() > 10000);
         byte[] initCode = Bytes.fromHexString(creationCode).toArray();
@@ -874,6 +1002,42 @@ public class XrcIntegrationTest {
     }
 
     @Test
+    public void normalRestartRejectsAContractHeightAheadOfTheIndex() throws Exception {
+        connectAndApply(service.deploy(key, UInt64.ONE, 1_000_000, 0, Bytes.fromHexString(RETURN42_INIT).toArray()));
+        // INDEX still has the height from before the forced setMain, but CONTRACT committed h1.
+        assertEquals(0, kernel.getBlockStore().getXdagStatus().getNmain());
+        kernel.setXrcEngine(XrcEngine.create(kernel));
+        IllegalStateException failure = assertThrows(IllegalStateException.class, () -> new BlockchainImpl(kernel));
+        assertTrue(failure.getMessage().contains("live CONTRACT height 1"));
+        kernel.getBlockStore().saveXdagStatus(blockchain.getXdagStats());
+        BlockchainImpl reopened = new BlockchainImpl(kernel);
+        reopened.stopCheckMain();
+        assertEquals(1, reopened.getLatestMainBlockNumber());
+    }
+
+    @Test
+    public void normalRestartChecksLiveDigestWithoutASnapshot() throws Exception {
+        connectAndApply(service.deploy(key, UInt64.ONE, 1_000_000, 0, Bytes.fromHexString(RETURN42_INIT).toArray()));
+        engine.getContractStore().putMeta(XrcContractStore.META_STATE_DIGEST, new byte[32]);
+        IllegalStateException failure = assertThrows(IllegalStateException.class, () -> XrcEngine.create(kernel));
+        assertTrue(failure.getCause().getMessage().contains("live CONTRACT state digest mismatch"));
+    }
+
+    @Test
+    public void missingGasCheckpointDoesNotDebitRewardOrAdvanceUnwind() throws Exception {
+        Block main = connectAndApply(service.deploy(key, UInt64.ONE, 1_000_000, 0,
+                Bytes.fromHexString(RETURN42_INIT).toArray()));
+        XAmount reward = main.getInfo().getAmount();
+        int flags = main.getInfo().getFlags();
+        engine.getContractStore().delete(XrcContractStore.metaKey("gasDigest/1".getBytes(StandardCharsets.UTF_8)));
+        blockchain.unSetMain(main);
+        assertTrue(engine.isStateCorrupted());
+        assertEquals(1, blockchain.getLatestMainBlockNumber());
+        assertEquals(flags, main.getInfo().getFlags());
+        assertEquals(reward, main.getInfo().getAmount());
+    }
+
+    @Test
     public void testMissingPayloadAtApplyTimeStopsTheEngineInsteadOfFailingTheReceipt() throws Exception {
         XrcService.Submission submission = service.deploy(key, UInt64.ONE, 1_000_000, 0,
                 Bytes.fromHexString(RETURN42_INIT).toArray(), XAmount.ZERO);
@@ -890,10 +1054,14 @@ public class XrcIntegrationTest {
                 engine.isStateCorrupted());
         assertNull("a corrupted apply must not leave a success/failure receipt as if it ran",
                 engine.getReceipt(submission.getTransactionBlock().getHashLow()));
+        assertEquals(0, blockchain.getLatestMainBlockNumber());
+        assertEquals(XAmount.ZERO, lastMain.getInfo().getAmount());
     }
 
     @Test
     public void testStateWriteFailureMarksTheEngineCorrupted() throws Exception {
+        UInt64 before = addressStore.getBalanceRaw(sender20.toArray());
+        addressStore.saveAmountSum(before);
         ToggleBatchKVSource failingSource = new ToggleBatchKVSource(engine.getContractStore().getDb());
         java.lang.reflect.Field storeField = XrcEngine.class.getDeclaredField("contractStore");
         storeField.setAccessible(true);
@@ -910,6 +1078,13 @@ public class XrcIntegrationTest {
         assertNotNull(engine.getContractStore().getMeta(XrcContractStore.META_STATE_CORRUPTED));
         assertEquals(-1, engine.getLastAppliedHeight());
         assertEquals(Bytes32.ZERO, engine.getStateDigest());
+        assertNull(engine.getReceipt(deploy.getTransactionBlock().getHashLow()));
+        assertEquals(before, addressStore.getBalanceRaw(sender20.toArray()));
+        assertEquals(before, addressStore.getAmountSumRaw());
+        assertEquals(0, blockchain.getLatestMainBlockNumber());
+        assertEquals(XAmount.ZERO, lastMain.getInfo().getAmount());
+        blockchain.setMain(lastMain);
+        assertEquals(0, blockchain.getLatestMainBlockNumber());
     }
 
     // ------------------------------------------------------------------

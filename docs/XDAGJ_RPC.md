@@ -38,11 +38,11 @@ that they may execute the EVM in a transient state overlay (nothing is persisted
 | `xdag_getContractStorage` | `address`, `slot`, `[blockTag]` | 32-byte storage value as `0x` hex (zero when unset) |
 | `xdag_getContractAccount` | `address`, `[blockTag]` | `exists`, EVM `nonce`, `codeSize`, ledger balance in native units, ledger nonce |
 | `xdag_callContract` | `from`, `to`, `data`, `gas`, `value`, `[blockTag]` | Read-only call (`eth_call` equivalent); `value` is in native units (1 XDAG = 2^32) |
-| `xdag_getXrcReceipt` | `txHash` | Persisted receipt: `success`, `gasUsed`, `gasPrice`, `feePaid`, `feeBurned`, `minerFee`, `returnData`, `logs`, `error`, `contractAddress` |
-| `xdag_estimateContractGas` | `from`, `to`, `data`, `value` | Gas estimate with a 12.5% + 5000 margin |
+| `xdag_getXrcReceipt` | `txHash` | Persisted receipt: `success`, `gasUsed`, `gasPrice`, `feePaidNative`, `feeBurnedNative`, `minerFeeNative`, `valueNative`, `returnData`, `logs`, `error`, `contractAddress` |
+| `xdag_estimateContractGas` | `from`, `to`, `data`, `value` | Gas estimate with a 12.5% + 5000 margin. For deployment, set `to` to `null` or `""` and pass init code in `data`. |
 | `xdag_gasPrice` | – | `baseFee`, `suggestedGasPrice`, `minBaseFee`, `baseFeeBurned`, `blockGasLimit`, `blockGasTarget`, `lastBlockGasUsed`, `maxGasPrice` |
-| `xdag_personal_deployContract` | `initCodeHex`, `gas`, `gasPrice`, `value` | Deploy with the node wallet; returns `[txAddress, contractAddress, txHashHex]` |
-| `xdag_personal_callContract` | `address`, `dataHex`, `gas`, `gasPrice`, `value` | Call with the node wallet; returns `[txAddress, contractAddress, txHashHex]` |
+| `xdag_personal_deployContract` | `initCodeHex`, `gas`, `gasPrice`, `value` | Deploy with the node wallet; on success `result.result` is `[txAddress, contractAddress, txHashHex]` |
+| `xdag_personal_callContract` | `address`, `dataHex`, `gas`, `gasPrice`, `value` | Call with the node wallet; on success `result.result` is `[txAddress, contractAddress, txHashHex]` |
 
 `address` accepts a 20-byte Base58Check XDAG address or `0x` + 40 hex characters.
 `txHash` accepts `0x` + 64 hex characters or a 32-byte Base58Check string.

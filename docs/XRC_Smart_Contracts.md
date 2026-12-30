@@ -131,7 +131,7 @@ with the low 32 bits being the binary fraction. All EVM values in XRC (`msg.valu
 ```
 
 This makes contract balances and ledger balances **bit-for-bit identical**, with no decimal conversion
-error. `valueNative` / `balanceNative` in RPC are the decimal strings of that unit. The `decimals` of
+error. RPC returns `valueNative` as a JSON integer and `balanceNative` as a decimal string. The `decimals` of
 tokens such as ERC-20 are defined by the contract itself and are unrelated to the XDAG value unit.
 
 ### 5.2 Gas market
@@ -439,10 +439,10 @@ All interfaces are JSON-RPC 2.0 POST with the method prefix `xdag_`.
 | `xdag_getContractStorage` | `address`, `slot`, `[blockTag]` | Storage slot value (32-byte hex) |
 | `xdag_getContractAccount` | `address`, `[blockTag]` | nonce, codeSize, exists, balance in native units |
 | `xdag_callContract` | `from`, `to`, `data`, `gas`, `value`, `[blockTag]` | Read-only call (like `eth_call`), not persisted |
-| `xdag_getXrcReceipt` | `txHash` | receipt: success, gasUsed, gasPrice, feePaid, feeBurned, minerFee, returnData, logs, error |
-| `xdag_estimateContractGas` | `from`, `to`, `data`, `value` | Gas estimation (includes 12.5% + 5000 margin) |
-| `xdag_personal_deployContract` | `initCodeHex`, `gas`, `gasPrice`, `value` | Deploy with the node's default wallet (returns `[txAddress, contractAddress, txHashHex]`) |
-| `xdag_personal_callContract` | `address`, `dataHex`, `gas`, `gasPrice`, `value` | Call with the node's default wallet (returns `[txAddress, contractAddress, txHashHex]`) |
+| `xdag_getXrcReceipt` | `txHash` | receipt: success, gasUsed, gasPrice, feePaidNative, feeBurnedNative, minerFeeNative, returnData, logs, error |
+| `xdag_estimateContractGas` | `from`, `to`, `data`, `value` | Gas estimation (includes 12.5% + 5000 margin); `to` set to `null` or `""` estimates deployment of the init code in `data` |
+| `xdag_personal_deployContract` | `initCodeHex`, `gas`, `gasPrice`, `value` | Deploy with the node's default wallet; `result.result` contains `[txAddress, contractAddress, txHashHex]` on success |
+| `xdag_personal_callContract` | `address`, `dataHex`, `gas`, `gasPrice`, `value` | Call with the node's default wallet; `result.result` contains `[txAddress, contractAddress, txHashHex]` on success |
 
 `address` accepts Base58Check or `0x` + 40 hex; `txHash` accepts `0x` + 64 hex or 32-byte Base58.
 `blockTag` accepts `latest`, `pending`, `safe`, `finalized` or the current head height. XDAGJ keeps a
@@ -625,7 +625,7 @@ Checklist for wallets, explorers, pools and SDKs:
   that references the chain head. Payloads stay in the bounded pool until the transaction is
   admitted; admission promotes the whole chain atomically, or the transaction is rejected.
 - **Receipt confirmation**: poll `xdag_getXrcReceipt(txHash)` until `found = true`. The receipt
-  carries `success`, `gasUsed`, `gasPrice`, `feePaid`, `feeBurned`, `minerFee`, `returnData`,
+  carries `success`, `gasUsed`, `gasPrice`, `feePaidNative`, `feeBurnedNative`, `minerFeeNative`, `returnData`,
   `logs` and `error`. A reverted transaction is final for that block but keeps its return data and
   logs for diagnostics; apply the confirmation depth required by the integration.
 - **Minimal SDK flow**: (1) compute the next nonce; (2) build and sign the envelope; (3) submit the

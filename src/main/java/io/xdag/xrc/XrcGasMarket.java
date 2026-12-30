@@ -157,12 +157,14 @@ public class XrcGasMarket {
     }
 
     /**
-     * Starts the gas accounting of a main block. Missing empty blocks caused by an earlier crash
-     * are filled with zero usage, and the base-fee record of {@code height} is created or checked.
+     * Starts gas accounting for the next height. Replacing a committed block requires an unwind.
      */
     public void beginBlock(long height) {
         recoverPending();
         long last = lastBlockHeight();
+        if (height <= last) {
+            throw new IllegalStateException("gas-market height " + height + " already committed (last " + last + ")");
+        }
         if (last + 1 < height) {
             // Every active main block records its gas usage. A gap means those records were lost,
             // so inventing zero-usage blocks would silently move the base fee; refuse instead.

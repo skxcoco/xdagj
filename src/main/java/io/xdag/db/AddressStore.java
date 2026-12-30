@@ -46,6 +46,8 @@ public interface AddressStore extends XdagLifecycle {
 
     XAmount getAllBalance();
 
+    UInt64 getAmountSumRaw();
+
     void saveAddressSize(byte[] addressSize);
 
     void saveAmountSum(UInt64 balanceSum);
@@ -83,4 +85,7 @@ public interface AddressStore extends XdagLifecycle {
      * when needed.
      */
     void setBalanceRaw(byte[] address, UInt64 balance);
+
+    /** Undo creation of a balance row, including its contribution to the address count. */
+    void deleteBalanceRaw(byte[] address);
 }

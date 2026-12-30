@@ -26,6 +26,8 @@ package io.xdag.db.rocksdb;
 import io.xdag.core.XAmount;
 import io.xdag.db.AddressStore;
 import io.xdag.utils.BytesUtils;
+import java.util.List;
+import java.util.Map;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.tuweni.bytes.Bytes;
 import org.apache.tuweni.units.bigints.UInt64;
@@ -87,8 +89,12 @@ public class AddressStoreImpl implements AddressStore {
     }
 
     public XAmount getAllBalance() {
-        UInt64 u64v = UInt64.fromBytes(Bytes.wrap(addressSource.get(new byte[]{AMOUNT_SUM})));
-        return XAmount.ofXAmount(u64v.toLong());
+        return XAmount.ofXAmount(getAmountSumRaw().toLong());
+    }
+
+    @Override
+    public UInt64 getAmountSumRaw() {
+        return UInt64.fromBytes(Bytes.wrap(addressSource.get(new byte[]{AMOUNT_SUM})));
     }
 
     @Override
@@ -200,9 +206,21 @@ public class AddressStoreImpl implements AddressStore {
         if (address.length != ADDRESS_SIZE) {
             throw new IllegalArgumentException("address must be " + ADDRESS_SIZE + " bytes");
         }
-        if (addressSource.get(BytesUtils.merge(ADDRESS, address)) == null) {
-            addAddress(address);
+        byte[] key = BytesUtils.merge(ADDRESS, address);
+        if (addressSource.get(key) == null) {
+            addressSource.writeBatch(Map.of(key, balance.toBytes().toArray(),
+                    new byte[]{ADDRESS_SIZE}, getAddressSize().add(UInt64.ONE).toBytes().toArray()), List.of());
+        } else {
+            addressSource.put(key, balance.toBytes().toArray());
         }
-        addressSource.put(BytesUtils.merge(ADDRESS, address), balance.toBytes().toArray());
+    }
+
+    @Override
+    public void deleteBalanceRaw(byte[] address) {
+        byte[] key = BytesUtils.merge(ADDRESS, address);
+        if (addressSource.get(key) != null) {
+            addressSource.writeBatch(Map.of(new byte[]{ADDRESS_SIZE},
+                    getAddressSize().subtract(UInt64.ONE).toBytes().toArray()), List.of(key));
+        }
     }
 }

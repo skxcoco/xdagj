@@ -45,6 +45,7 @@ import io.xdag.utils.HashUtils;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.tuweni.bytes.Bytes;
 import org.apache.tuweni.bytes.Bytes32;
+import org.apache.tuweni.units.bigints.UInt64;
 
 import java.math.BigInteger;
 import java.nio.file.Files;
@@ -127,6 +128,15 @@ public class XrcEngine {
         this.ledger = new XrcLedger(addressStore);
         this.payloadLifecycle = new XrcPayloadLifecycle(contractStore);
         this.gasMarket = new XrcGasMarket(contractStore, getActivationHeight());
+        // A pending journal must see the transaction digest, before gas finalization replaces it.
+        stateCorrupted = contractStore.getMeta(XrcContractStore.META_STATE_CORRUPTED) != null;
+        if (!stateCorrupted) {
+            recoverPendingJournals();
+        }
+        if (stateCorrupted) {
+            throw new IllegalStateException(
+                    "contract state is marked corrupted; resync from a clean snapshot is required");
+        }
         long recoveredGasHeight = this.gasMarket.initialize();
         if (recoveredGasHeight > 0) {
             appendGasDigest(recoveredGasHeight);
@@ -138,13 +148,7 @@ public class XrcEngine {
                 appendGasDigest(lastGasHeight);
             }
         }
-        recoverPendingJournals();
         validateSnapshotState(snapshot);
-        if (stateCorrupted || contractStore.getMeta(XrcContractStore.META_STATE_CORRUPTED) != null) {
-            stateCorrupted = true;
-            throw new IllegalStateException(
-                    "contract state is marked corrupted; resync from a clean snapshot is required");
-        }
     }
 
     /**
@@ -249,10 +253,13 @@ public class XrcEngine {
      * or partially copied CONTRACT database would otherwise be extended silently.
      */
     private void validateSnapshotState(SnapshotManifest snapshot) {
+        long last = getLastAppliedHeight();
         if (snapshot == null) {
+            if (last > 0) {
+                validateLiveDigestCheckpoint(last);
+            }
             return;
         }
-        long last = getLastAppliedHeight();
         long activation = getActivationHeight();
         boolean booted = blockStore.isSnapshotBoot();
         String expectedDigest = snapshot.getStateDigest();
@@ -922,14 +929,14 @@ public class XrcEngine {
                 evmReceipt.getReturnData(), logs, error);
 
         if (persist) {
+            long blockGasUsed = context == null ? gasUsed : context.getGasUsed();
             if (success) {
                 try {
                     if (minerFee > 0) {
                         repository.addBalance(coinbase, BigInteger.valueOf(minerFee));
                     }
                     long storageDeposit = chargeStorageDeposit(envelope.getSender(), repository);
-                    persistTransaction(txHash, blockHash, height, repository, receipt,
-                            context == null ? gasUsed : context.getGasUsed(), storageDeposit);
+                    persistTransaction(txHash, blockHash, height, repository, receipt, blockGasUsed, storageDeposit);
                 } catch (Throwable t) {
                     log.error("Failed to persist XRC state for tx {}", Bytes32.wrap(txHash).toHexString(), t);
                     // The transaction is already part of the main chain. If its state could not
@@ -937,13 +944,11 @@ public class XrcEngine {
                     // chain, so stop extending contract state instead of continuing silently.
                     markCorrupted("Failed to persist XRC state for tx "
                             + Bytes32.wrap(txHash).toHexString(), t);
-                    storeReceipt(receipt);
                     return new XrcExecutionResult(false, gasUsed, evmReceipt.getReturnData(),
-                            contract, "state commit failed: " + t.getMessage(), receipt);
+                            contract, "state commit failed: " + t.getMessage(), null);
                 }
             } else {
-                settleGas(envelope, txHash, blockHash, height, coinbase, gasUsed, gasPrice, feePaid,
-                        feeBurned, minerFee, receipt);
+                settleGas(envelope, txHash, blockHash, height, coinbase, blockGasUsed, receipt);
             }
         }
         return new XrcExecutionResult(success, gasUsed, evmReceipt.getReturnData(), contract, error, receipt);
@@ -954,8 +959,9 @@ public class XrcEngine {
      * discarded, but the consumed gas is still paid to the miner (Ethereum semantics).
      */
     private void settleGas(XrcEnvelope envelope, byte[] txHash, byte[] blockHash, long height,
-                           Bytes coinbase, long gasUsed, long gasPrice, long feePaid, long feeBurned,
-                           long minerFee, XrcReceipt receipt) {
+                           Bytes coinbase, long blockGasUsed, XrcReceipt receipt) {
+        long feePaid = receipt.getFeePaid();
+        long minerFee = receipt.getMinerFee();
         if (feePaid <= 0) {
             storeReceipt(receipt);
             return;
@@ -966,7 +972,7 @@ public class XrcEngine {
         if (minerFee > 0 && !isZeroAddress(coinbase)) {
             settlement.addBalance(coinbase, BigInteger.valueOf(minerFee));
         }
-        persistTransaction(txHash, blockHash, height, settlement, receipt, gasUsed, 0L);
+        persistTransaction(txHash, blockHash, height, settlement, receipt, blockGasUsed, 0L);
     }
 
     private XrcExecutionResult failLate(XrcEnvelope envelope, byte[] txHash, byte[] blockHash, long height,
@@ -1216,21 +1222,14 @@ public class XrcEngine {
             journal.add(XrcJournal.Entry.state(burnedKey, oldBurned));
             puts.put(burnedKey, longToBytes(updated));
         }
-        long amountSumDelta;
-        try {
-            amountSumDelta = Math.addExact(-burnedDelta, -depositPoolDelta);
-        } catch (ArithmeticException e) {
-            amountSumDelta = Long.MIN_VALUE / 2;
-        }
+        long amountSumDelta = Math.subtractExact(-burnedDelta, depositPoolDelta);
+        UInt64 newSum = null;
         if (amountSumDelta != 0) {
-            XAmount oldSum = addressStore.getAllBalance();
-            XAmount delta = XAmount.ofXAmount(Math.abs(amountSumDelta));
-            XAmount newSum = amountSumDelta > 0 ? oldSum.add(delta) : oldSum.subtract(delta);
-            if (newSum.isNegative()) {
-                newSum = XAmount.ZERO;
-            }
-            journal.add(XrcJournal.Entry.amountSum(longToBytes(oldSum.toXAmount().toLong())));
-            addressStore.updateAllBalance(newSum);
+            UInt64 oldSum = addressStore.getAmountSumRaw();
+            UInt64 delta = UInt64.valueOf(Math.abs(amountSumDelta));
+            newSum = amountSumDelta > 0 ? oldSum.add(delta)
+                    : oldSum.compareTo(delta) < 0 ? UInt64.ZERO : oldSum.subtract(delta);
+            journal.add(XrcJournal.Entry.amountSum(oldSum.toBytes().toArray()));
         }
 
         byte[] oldDigest = getStateDigest().toArray();
@@ -1245,6 +1244,10 @@ public class XrcEngine {
         puts.put(XrcContractStore.journalIndexKey(height, Bytes.wrap(txHash)), txHash);
 
         try {
+            // No ADDRESS writes are safe until the undo journal has been stored.
+            if (newSum != null) {
+                addressStore.saveAmountSum(newSum);
+            }
             balanceUpdates.forEach(ledger::setBalance);
 
             puts.put(XrcContractStore.metaKey(XrcContractStore.META_STATE_DIGEST), newDigest);
@@ -1366,19 +1369,19 @@ public class XrcEngine {
                 deletes.add(entry.key);
             }
         }
-        contractStore.writeBatch(puts, deletes);
+        // Restore ADDRESS even if the failed CONTRACT batch still cannot be written.
         for (XrcJournal.Entry entry : balances) {
             if (entry.hadOldValue) {
                 ledger.setBalance(Bytes.wrap(entry.key), new BigInteger(1, entry.oldValue));
             } else {
-                ledger.setBalance(Bytes.wrap(entry.key), BigInteger.ZERO);
+                addressStore.deleteBalanceRaw(entry.key);
             }
         }
         for (XrcJournal.Entry entry : amountSums) {
-            long oldValue = entry.hadOldValue ? Bytes.wrap(entry.oldValue).toLong() : 0L;
-            addressStore.updateAllBalance(XAmount.ofXAmount(oldValue));
+            addressStore.saveAmountSum(entry.hadOldValue ? UInt64.fromBytes(Bytes.wrap(entry.oldValue)) : UInt64.ZERO);
         }
-        contractStore.putMeta(XrcContractStore.META_STATE_DIGEST, journal.getOldDigest());
+        puts.put(XrcContractStore.metaKey(XrcContractStore.META_STATE_DIGEST), journal.getOldDigest());
+        contractStore.writeBatch(puts, deletes);
     }
 
     public void recoverPendingJournals() {
@@ -1692,34 +1695,15 @@ public class XrcEngine {
         return blocks == null || blocks.isEmpty() ? null : blocks.get(0);
     }
 
-    /**
-     * Best effort gas bid of a transaction, used as the miner ordering key of the orphan pool.
-     * The value is the maximum gas cost converted to nano XDAG; it never affects consensus.
-     */
+    /** Maximum miner tip at the current base fee, in nano XDAG. */
     public XAmount gasBid(Block txBlock) {
-        try {
-            XrcEnvelope envelope = envelopeOf(txBlock);
-            if (envelope == null) {
-                return XAmount.ZERO;
-            }
-            // The base fee is burned, so only the tip above it is revenue for the miner. Ordering
-            // the orphan pool by gasLimit * gasPrice would overvalue a transaction whose whole bid
-            // is consumed by the burn.
-            long tipPerGas = Math.max(0L, envelope.getGasPrice() - getBaseFee());
-            BigInteger nativeTip = BigInteger.valueOf(tipPerGas)
-                    .multiply(BigInteger.valueOf(envelope.getGasLimit()));
-            BigInteger nano = nativeTip.multiply(BigInteger.valueOf(1_000_000_000L))
-                    .divide(BigInteger.valueOf(1L << 32));
-            if (nano.signum() == 0) {
-                return XAmount.ZERO;
-            }
-            if (nano.compareTo(BigInteger.valueOf(Long.MAX_VALUE)) > 0) {
-                return XAmount.of(Long.MAX_VALUE);
-            }
-            return XAmount.of(nano.longValueExact());
-        } catch (Throwable t) {
-            return XAmount.ZERO;
-        }
+        return XAmount.of(nativeToNano(gasBidNative(txBlock, getBaseFee())));
+    }
+
+    /** Use one base fee for a whole selection pass, even if the chain advances while packing. */
+    public long gasBidNative(Block txBlock, long baseFee) {
+        TxValidation tx = validateTransactionStructure(txBlock);
+        return tx.isValid() ? Math.multiplyExact(Math.max(0, tx.gasPrice - baseFee), tx.gasLimit) : 0L;
     }
 
     /**
@@ -1729,21 +1713,6 @@ public class XrcEngine {
      */
     public long gasLimitOf(Block txBlock) {
         return validateTransactionStructure(txBlock).getGasLimit();
-    }
-
-    private XrcEnvelope envelopeOf(Block txBlock) {
-        if (txBlock == null || txBlock.getInfo() == null) {
-            return null;
-        }
-        try {
-            XrcRemark remark = XrcRemark.parse(txBlock.getInfo().getRemark());
-            if (remark == null) {
-                return null;
-            }
-            return XrcEnvelope.decode(XrcPayload.reassemble(txBlock, this::lookupRawBlock, remark));
-        } catch (XrcValidationException e) {
-            return null;
-        }
     }
 
     public static String formatNative(BigInteger value) {

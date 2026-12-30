@@ -38,11 +38,11 @@
 | `xdag_getContractStorage` | `address`, `slot`, `[blockTag]` | 32 字节存储值，以 `0x` 十六进制表示（未设置时为零） |
 | `xdag_getContractAccount` | `address`, `[blockTag]` | `exists`、EVM `nonce`、`codeSize`、以原生单位表示的账本余额、账本 nonce |
 | `xdag_callContract` | `from`, `to`, `data`, `gas`, `value`, `[blockTag]` | 只读调用（等价于 `eth_call`）；`value` 以原生单位表示（1 XDAG = 2^32） |
-| `xdag_getXrcReceipt` | `txHash` | 持久化回执：`success`、`gasUsed`、`gasPrice`、`feePaid`、`feeBurned`、`minerFee`、`returnData`、`logs`、`error`、`contractAddress` |
-| `xdag_estimateContractGas` | `from`, `to`, `data`, `value` | Gas 估算，含 12.5% + 5000 的余量 |
+| `xdag_getXrcReceipt` | `txHash` | 持久化回执：`success`、`gasUsed`、`gasPrice`、`feePaidNative`、`feeBurnedNative`、`minerFeeNative`、`valueNative`、`returnData`、`logs`、`error`、`contractAddress` |
+| `xdag_estimateContractGas` | `from`, `to`, `data`, `value` | Gas 估算，含 12.5% + 5000 的余量。估算部署时，`to` 传 `null` 或 `""`，`data` 传初始化代码。 |
 | `xdag_gasPrice` | 无 | `baseFee`、`suggestedGasPrice`、`minBaseFee`、`baseFeeBurned`、`blockGasLimit`、`blockGasTarget`、`lastBlockGasUsed`、`maxGasPrice` |
-| `xdag_personal_deployContract` | `initCodeHex`, `gas`, `gasPrice`, `value` | 使用节点钱包部署；返回 `[txAddress, contractAddress, txHashHex]` |
-| `xdag_personal_callContract` | `address`, `dataHex`, `gas`, `gasPrice`, `value` | 使用节点钱包调用；返回 `[txAddress, contractAddress, txHashHex]` |
+| `xdag_personal_deployContract` | `initCodeHex`, `gas`, `gasPrice`, `value` | 使用节点钱包部署；成功时 `result.result` 为 `[txAddress, contractAddress, txHashHex]` |
+| `xdag_personal_callContract` | `address`, `dataHex`, `gas`, `gasPrice`, `value` | 使用节点钱包调用；成功时 `result.result` 为 `[txAddress, contractAddress, txHashHex]` |
 
 `address` 接受 20 字节 Base58Check 的 XDAG 地址，或 `0x` + 40 个十六进制字符。
 `txHash` 接受 `0x` + 64 个十六进制字符，或 32 字节 Base58Check 字符串。

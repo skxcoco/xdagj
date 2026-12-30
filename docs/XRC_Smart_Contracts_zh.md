@@ -120,8 +120,8 @@ XRC 的所有 EVM 价值（`msg.value`、`BALANCE`、`CALL{value:}`、`SELFDESTR
 1 XDAG = 2^32 = 4,294,967,296 value units
 ```
 
-这样合约余额与账本余额**逐位一致**，不存在十进制转换误差。RPC 中的 `valueNative` / `balanceNative`
-即为该单位的十进制字符串。ERC-20 等代币的 `decimals` 由合约自行定义，与 XDAG 价值单位无关。
+这样合约余额与账本余额**逐位一致**，不存在十进制转换误差。RPC 中的 `valueNative` 为 JSON 整数，
+`balanceNative` 为十进制字符串。ERC-20 等代币的 `decimals` 由合约自行定义，与 XDAG 价值单位无关。
 
 ### 5.2 Gas 市场
 
@@ -385,10 +385,10 @@ xrc.archive = false              # 保留全部历史（归档/浏览器节点�
 | `xdag_getContractStorage` | `address`, `slot`, `[blockTag]` | storage 槽值（32 字节 hex） |
 | `xdag_getContractAccount` | `address`, `[blockTag]` | nonce、codeSize、exists、原生单位余额 |
 | `xdag_callContract` | `from`, `to`, `data`, `gas`, `value`, `[blockTag]` | 只读调用（类似 `eth_call`），不落盘 |
-| `xdag_getXrcReceipt` | `txHash` | receipt：success、gasUsed、gasPrice、feePaid、feeBurned、minerFee、returnData、logs、error |
-| `xdag_estimateContractGas` | `from`, `to`, `data`, `value` | gas 估算（含 12.5% + 5000 余量） |
-| `xdag_personal_deployContract` | `initCodeHex`, `gas`, `gasPrice`, `value` | 用节点默认钱包部署（返回 `[txAddress, contractAddress, txHashHex]`） |
-| `xdag_personal_callContract` | `address`, `dataHex`, `gas`, `gasPrice`, `value` | 用节点默认钱包调用（返回 `[txAddress, contractAddress, txHashHex]`） |
+| `xdag_getXrcReceipt` | `txHash` | receipt：success、gasUsed、gasPrice、feePaidNative、feeBurnedNative、minerFeeNative、returnData、logs、error |
+| `xdag_estimateContractGas` | `from`, `to`, `data`, `value` | gas 估算（含 12.5% + 5000 余量）；部署估算时 `to` 传 `null` 或 `""`，`data` 传初始化代码 |
+| `xdag_personal_deployContract` | `initCodeHex`, `gas`, `gasPrice`, `value` | 用节点默认钱包部署，成功时 `result.result` 为 `[txAddress, contractAddress, txHashHex]` |
+| `xdag_personal_callContract` | `address`, `dataHex`, `gas`, `gasPrice`, `value` | 用节点默认钱包调用，成功时 `result.result` 为 `[txAddress, contractAddress, txHashHex]` |
 
 `address` 支持 Base58Check 或 `0x` + 40 hex；`txHash` 支持 `0x` + 64 hex 或 32 字节 Base58。
 `blockTag` 接受 `latest`、`pending`、`safe`、`finalized` 或当前主链高度。XDAGJ 只保留一份已提交状态，
@@ -546,7 +546,7 @@ xdag> xrc receipt <txHash hex>
   顺序），再提交引用链头的交易区块。payload 只进入有界池，直到交易准入时才持久化；准入会原子地
   提升整条链，否则拒绝该交易。
 - **回执确认**：轮询 `xdag_getXrcReceipt(txHash)` 直到 `found = true`。回执包含 `success`、
-  `gasUsed`、`gasPrice`、`feePaid`、`feeBurned`、`minerFee`、`returnData`、`logs`、`error`。
+  `gasUsed`、`gasPrice`、`feePaidNative`、`feeBurnedNative`、`minerFeeNative`、`returnData`、`logs`、`error`。
   回滚交易在该区块内即最终确定，但保留返回数据与 logs 供诊断；确认深度由接入方自行决定。
 - **最小 SDK 流程**：(1) 计算下一 nonce；(2) 构造并签名信封；(3) 提交 payload 链与交易区块；
   (4) 等待回执；(5) 通过 `xdag_callContract` / `xdag_getContractStorage` 读取状态。第 12 节的 Java

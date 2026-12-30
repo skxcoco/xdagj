@@ -95,6 +95,19 @@ public class XrcRpcErrorsTest {
     }
 
     @Test
+    public void deploymentEstimateRequiresInitCode() {
+        assertInvalidParams(() -> api.xdag_estimateContractGas("", "", "0x", "0"), "init code");
+        assertInvalidParams(() -> api.xdag_estimateContractGas("", null, "0xzz", "0"), "init code hex");
+    }
+
+    @Test
+    public void invalidGasAndValueAreParameterErrors() {
+        assertInvalidParams(() -> api.xdag_callContract("", CONTRACT, "", "1M", "0"), "gas limit");
+        assertInvalidParams(() -> api.xdag_estimateContractGas("", CONTRACT, "", "-1"), "value");
+        assertInvalidParams(() -> api.xdag_callContract("", CONTRACT, "", "", "9223372036854775808"), "value");
+    }
+
+    @Test
     public void callRejectsMalformedContractAddress() {
         assertInvalidParams(() -> api.xdag_callContract("", "0x1234", "", "100000", "0"),
                 "invalid address");

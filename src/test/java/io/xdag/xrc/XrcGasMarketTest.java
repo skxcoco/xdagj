@@ -107,6 +107,18 @@ public class XrcGasMarketTest {
     }
 
     @Test
+    public void cannotReopenACommittedHeightWithoutUnwinding() {
+        XrcGasMarket market = new XrcGasMarket(new XrcContractStore(new InMemoryKVSource()), 0);
+        market.initialize();
+        market.beginBlock(1);
+        market.commitBlock(new XrcBlockContext(1, market.baseFeeAt(1),
+                XrcConstants.BLOCK_GAS_LIMIT, Bytes.wrap(new byte[20])));
+        assertThrows(IllegalStateException.class, () -> market.beginBlock(1));
+        market.unwindBlock(1);
+        market.beginBlock(1);
+    }
+
+    @Test
     public void heightGapIsRejectedInsteadOfInventingEmptyBlocks() {
         XrcContractStore store = new XrcContractStore(new InMemoryKVSource());
         XrcGasMarket market = new XrcGasMarket(store, 0);

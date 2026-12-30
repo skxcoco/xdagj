@@ -447,7 +447,10 @@ public class XrcSnapshotGuardTest {
         assertEquals("digest at height " + height, a.getStateDigest(), b.getStateDigest());
         assertEquals(expected.getAddressStore().getAddressSize(), actual.getAddressStore().getAddressSize());
         assertEquals(expected.getAddressStore().getAllBalance(), actual.getAddressStore().getAllBalance());
+        assertEquals(expected.getAddressStore().getAmountSumRaw(), actual.getAddressStore().getAmountSumRaw());
         for (Bytes address : List.of(sender, miner)) {
+            assertEquals(expected.getAddressStore().getExecutedNonceNum(address.toArray()),
+                    actual.getAddressStore().getExecutedNonceNum(address.toArray()));
             assertEquals(expected.getAddressStore().getBalanceRaw(address.toArray()),
                     actual.getAddressStore().getBalanceRaw(address.toArray()));
         }

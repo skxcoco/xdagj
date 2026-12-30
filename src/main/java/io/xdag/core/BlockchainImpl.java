@@ -207,15 +207,16 @@ public class BlockchainImpl implements Blockchain {
             this.xdagTopStatus = Objects.requireNonNullElseGet(storedTopStatus, XdagTopStatus::new);
 
             Block lastBlock = getBlockByHeight(xdagStats.nmain);
-            if (manifest != null) {
-                if (lastBlock == null || xdagStats.nmain < snapshotHeight) {
-                    throw new IllegalStateException("live block index is missing or behind the snapshot height "
-                            + snapshotHeight);
-                }
-                if (xrcEngine != null && xrcEngine.isActivated(xdagStats.nmain)
-                        && xrcEngine.getLastAppliedHeight() != xdagStats.nmain) {
-                    throw new IllegalStateException("live CONTRACT height " + xrcEngine.getLastAppliedHeight()
-                            + " does not match the main chain height " + xdagStats.nmain);
+            if (manifest != null && (lastBlock == null || xdagStats.nmain < snapshotHeight)) {
+                throw new IllegalStateException("live block index is missing or behind the snapshot height "
+                        + snapshotHeight);
+            }
+            if (xrcEngine != null) {
+                long applied = xrcEngine.getLastAppliedHeight();
+                if (applied > xdagStats.nmain || (xdagStats.nmain > 0 && xrcEngine.isActivated(xdagStats.nmain)
+                        && applied != xdagStats.nmain)) {
+                    throw new IllegalStateException("live CONTRACT height " + applied
+                            + " does not match the main chain height " + xdagStats.nmain + "; resync required");
                 }
             }
             if (lastBlock != null) {
@@ -616,6 +617,9 @@ public class BlockchainImpl implements Blockchain {
             // Check current main chain
             if (!payloadBlock) {
                 checkNewMain();
+                if (xrcEngine != null && xrcEngine.isStateCorrupted()) {
+                    return ImportResult.ERROR;
+                }
             }
 
             // Check if block is ours
@@ -655,6 +659,9 @@ public class BlockchainImpl implements Blockchain {
 
                 // Unwind main chain to ancestor
                 unWindMain(blockRef);
+                if (xrcEngine != null && xrcEngine.isStateCorrupted()) {
+                    return ImportResult.ERROR;
+                }
 
                 // Update new chain
                 updateNewChain(block, isSyncFixFork(xdagStats.nmain));
@@ -1181,6 +1188,9 @@ public class BlockchainImpl implements Blockchain {
                 // Update corresponding flag information
                 if ((tmp.getInfo().flags & BI_MAIN) != 0) {
                     unSetMain(tmp);
+                    if (xrcEngine != null && xrcEngine.isStateCorrupted()) {
+                        return;
+                    }
                     // Fix: Need to update block info in database like height 210729
                     blockStore.saveBlockInfo(tmp.getInfo());
                 }
@@ -1367,6 +1377,9 @@ public class BlockchainImpl implements Blockchain {
         // block reach this point exactly once (the BI_MAIN_REF guard above prevents replays).
         if (contractTx && mainBlock != null) {
             XrcExecutionResult xrcResult = xrcEngine.apply(block, mainBlock, xrcContext);
+            if (xrcEngine.isStateCorrupted()) {
+                throw new IllegalStateException("XRC state commit failed; stopping main block application");
+            }
             if (xrcResult != null) {
                 log.debug("XRC tx {} executed: success={}, gasUsed={}, contract={}",
                         block.getHashLow().toHexString(), xrcResult.isSuccess(), xrcResult.getGasUsed(),
@@ -1411,6 +1424,9 @@ public class BlockchainImpl implements Blockchain {
             boolean contractTx = hasContractLinks(block);
             if (contractTx) {
                 xrcEngine.revert(block);
+                if (xrcEngine.isStateCorrupted()) {
+                    throw new IllegalStateException("XRC rollback failed; stopping main block unwind");
+                }
             }
             // TX block created by wallet or pool will not set fee = minGas, set here
 //            if (!block.getInputs().isEmpty() && block.getFee().equals(XAmount.ZERO)) {
@@ -1515,35 +1531,47 @@ public class BlockchainImpl implements Blockchain {
     public void setMain(Block block) {
 
         synchronized (this) {
+            if (xrcEngine != null && xrcEngine.isStateCorrupted()) {
+                return;
+            }
             // Set reward
             long mainNumber = xdagStats.nmain + 1;
             log.debug("mainNumber = {},hash = {}", mainNumber, Hex.toHexString(block.getInfo().getHash()));
             XAmount reward = getReward(mainNumber);
+            int previousFlags = block.getInfo().getFlags();
+            long previousHeight = block.getInfo().getHeight();
             block.getInfo().setHeight(mainNumber);
-            updateBlockFlag(block, BI_MAIN, true);
-
-            // Accept reward
-            acceptAmount(block, reward);
-            xdagStats.nmain++;
-
-            // Per-main-block gas accounting spans every contract transaction applied by this block.
-            XrcBlockContext xrcContext = xrcEngine != null && xrcEngine.isActivated(mainNumber)
-                    ? xrcEngine.beginBlock(block)
-                    : null;
-
-            // Recursively execute blocks referenced by main block and get fees
+            boolean active = xrcEngine != null && xrcEngine.isActivated(mainNumber);
+            XrcBlockContext xrcContext = null;
             XAmount mainBlockFee;
             try {
-                mainBlockFee = applyBlock(true, block, block, xrcContext); //the mainBlock may have tx, return the fee to itself.
+                if (active) {
+                    xrcContext = xrcEngine.beginBlock(block);
+                }
+                updateBlockFlag(block, BI_MAIN, true);
+                acceptAmount(block, reward);
+                xdagStats.nmain++;
+                mainBlockFee = applyBlock(true, block, block, xrcContext);
             } catch (RuntimeException e) {
-                if (xrcContext != null) {
+                if (active) {
+                    if (!xrcEngine.isStateCorrupted()) {
+                        xrcEngine.markIntegrityFailure("Failed to apply main block at height " + mainNumber);
+                    }
+                    // Do not publish a new tip or reward for a partially applied block. The
+                    // corruption marker still requires a resync for any affected descendants.
+                    block.getInfo().setHeight(previousHeight);
+                    block.getInfo().setFlags(previousFlags);
+                    if (xdagStats.nmain == mainNumber) {
+                        xdagStats.nmain--;
+                        acceptAmount(block, reward.negate());
+                    }
                     xrcEngine.abortBlock(xrcContext);
                 }
                 log.error("Failed to apply main block {}, stopping its application",
                         block.getHashLow().toHexString(), e);
                 return;
             }
-            if (mainBlockFee.isNegative() || (xrcContext != null && xrcEngine.isStateCorrupted())) {
+            if (mainBlockFee.isNegative()) {
                 // Never publish a gas checkpoint for a rejected or partially applied block.
                 if (xrcContext != null) {
                     xrcEngine.abortBlock(xrcContext);
@@ -1559,7 +1587,12 @@ public class BlockchainImpl implements Blockchain {
             updateBlockRef(block, new Address(block));
 
             if (xrcContext != null) {
-                xrcEngine.finishBlock(xrcContext);
+                try {
+                    xrcEngine.finishBlock(xrcContext);
+                } catch (RuntimeException e) {
+                    xrcEngine.markIntegrityFailure("Failed to finalize XRC block at height " + mainNumber);
+                    throw e;
+                }
             }
 
             if (randomx != null) {
@@ -1579,23 +1612,27 @@ public class BlockchainImpl implements Blockchain {
 
             log.debug("UnSet main,{}, mainnumber = {}", block.getHash().toHexString(), xdagStats.nmain);
 
-            XAmount reward = getReward(block.getInfo().getHeight());
-            updateBlockFlag(block, BI_MAIN, false);
-
-            xdagStats.nmain--;
-
-            acceptAmount(block, XAmount.ZERO.subtract(reward));
             // The gas-market digest must be restored before transaction journals are reverted,
             // because each journal restores the digest that existed before its transaction.
             if (xrcEngine != null) {
+                if (xrcEngine.isStateCorrupted()) {
+                    return;
+                }
                 try {
                     xrcEngine.unwindBlock(block);
                 } catch (RuntimeException e) {
+                    if (!xrcEngine.isStateCorrupted()) {
+                        xrcEngine.markIntegrityFailure("Failed to unwind XRC block at height " + block.getInfo().getHeight());
+                    }
                     log.error("XRC unwind failed at height {}, aborting the main-chain unwind",
                             block.getInfo().getHeight(), e);
                     return;
                 }
             }
+            XAmount reward = getReward(block.getInfo().getHeight());
+            updateBlockFlag(block, BI_MAIN, false);
+            xdagStats.nmain--;
+            acceptAmount(block, reward.negate());
             unApplyBlock(block, true);
 
             acceptAmount(block, XAmount.ZERO.subtract(block.getFee()));

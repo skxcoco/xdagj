@@ -127,6 +127,19 @@ public class MinerGasPackingTest {
     }
 
     @Test
+    public void deferredVipTransactionBlocksLaterNoncesInTheRegularQueue() {
+        for (int i = 0; i < 5; i++) {
+            long gas = i == 4 ? 1_000_000L : i == 3 ? 10_000_000L : 9_000_000L;
+            long tip = i == 4 ? 1_000_000L : gas * 100;
+            store.addOrphanToMemory(orphanMeta(i, gas, tip, 0, 1), new byte[] {(byte) i});
+        }
+        assertEquals(List.of(1L, 2L, 3L), store.selectBlocks(16, Long.MAX_VALUE, true).stream()
+                .map(OrphanBlockStoreImpl.OrphanMeta::getNonce).toList());
+        assertEquals(List.of(4L, 5L), store.selectBlocks(16, Long.MAX_VALUE, true).stream()
+                .map(OrphanBlockStoreImpl.OrphanMeta::getNonce).toList());
+    }
+
+    @Test
     public void packingStopsAtTheBlockGasLimit() {
         // Three 20M-gas transactions cannot fit into a 30M-gas block: only one is packed.
         orphan(0, 20_000_000L, 3_000_000_000L);

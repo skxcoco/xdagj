@@ -287,7 +287,7 @@ public interface XdagApi extends XdagLifecycle {
     java.util.Map<String, Object> xdag_getXrcReceipt(String txHash);
 
     /**
-     * Estimates the gas needed by a contract call.
+     * Estimates a call, or a deployment with {@code data} as init code when {@code to} is blank or null.
      */
     String xdag_estimateContractGas(String from, String to, String data, String value);
 

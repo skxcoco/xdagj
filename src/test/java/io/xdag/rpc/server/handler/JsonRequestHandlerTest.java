@@ -276,6 +276,16 @@ public class JsonRequestHandlerTest {
     }
 
     @Test
+    public void testEstimateDeploymentWithNullDestination() throws Exception {
+        JsonRpcRequest request = MAPPER.readValue("""
+                {"jsonrpc":"2.0","method":"xdag_estimateContractGas",
+                 "params":["",null,"0x60006000f3","0"],"id":"6"}""", JsonRpcRequest.class);
+        request.validate();
+        when(xdagApi.xdag_estimateContractGas("", null, "0x60006000f3", "0")).thenReturn("110000");
+        assertEquals("110000", handler.handle(request));
+    }
+
+    @Test
     public void testGasPriceDispatch() throws Exception {
         java.util.Map<String, Object> gas = new java.util.LinkedHashMap<>();
         gas.put("baseFee", 200);

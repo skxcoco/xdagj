@@ -1135,8 +1135,8 @@ public class XdagApiImpl extends AbstractXdagLifecycle implements XdagApi {
                 ? Bytes.wrap(new byte[20]) : parseAddressParameter(from);
         Bytes contract = parseAddressParameter(to);
         Bytes callData = data == null || data.isBlank() ? Bytes.EMPTY : parseHexParameter(data, "call data");
-        long gasLimit = gas == null || gas.isBlank() ? engine.getMaxGasLimit() : Long.parseLong(gas.trim());
-        long callValue = value == null || value.isBlank() ? 0L : XrcEngine.parseNative(value).longValueExact();
+        long gasLimit = parseGasLimit(gas, engine);
+        long callValue = parseCallValue(value);
         XrcExecutionResult result = engine.call(sender, contract, callData, gasLimit, callValue, false);
         return toCallResult(result);
     }
@@ -1188,11 +1188,16 @@ public class XdagApiImpl extends AbstractXdagLifecycle implements XdagApi {
         XrcEngine engine = requireXrc();
         Bytes sender = from == null || from.isBlank()
                 ? Bytes.wrap(new byte[20]) : parseAddressParameter(from);
-        Bytes contract = parseAddressParameter(to);
-        Bytes callData = data == null || data.isBlank() ? Bytes.EMPTY : parseHexParameter(data, "call data");
-        long callValue = value == null || value.isBlank() ? 0L : XrcEngine.parseNative(value).longValueExact();
+        boolean create = to == null || to.isBlank();
+        Bytes contract = create ? Bytes.EMPTY : parseAddressParameter(to);
+        Bytes callData = data == null || data.isBlank() ? Bytes.EMPTY
+                : parseHexParameter(data, create ? "init code" : "call data");
+        if (create && callData.isEmpty()) {
+            throw JsonRpcException.invalidParams("Missing init code for contract deployment");
+        }
+        long callValue = parseCallValue(value);
         XrcExecutionResult result = engine.call(sender, contract, callData,
-                engine.getMaxGasLimit(), callValue, false, engine.getMaxGasLimit());
+                engine.getMaxGasLimit(), callValue, create, engine.getMaxGasLimit());
         if (!result.isSuccess()) {
             String reason = result.getError();
             throw JsonRpcException.serverError("contract call failed"
@@ -1217,9 +1222,9 @@ public class XdagApiImpl extends AbstractXdagLifecycle implements XdagApi {
             ECKeyPair key = kernel.getWallet().getDefKey();
             byte[] sender = toBytesAddress(key).toArray();
             UInt64 nonce = kernel.getAddressStore().getTxQuantity(sender).add(UInt64.ONE);
-            long gasLimit = gas == null || gas.isBlank() ? engine.getMaxGasLimit() : Long.parseLong(gas.trim());
+            long gasLimit = parseGasLimit(gas, engine);
             long price = parseGasPrice(gasPrice, engine);
-            long nativeValue = value == null || value.isBlank() ? 0L : XrcEngine.parseNative(value).longValueExact();
+            long nativeValue = parseCallValue(value);
             XrcService.Submission submission = service.deploy(key, nonce, gasLimit, price, nativeValue,
                     parseHexParameter(initCodeHex, "init code").toArray());
             if (!service.submit(submission)) {
@@ -1253,9 +1258,9 @@ public class XdagApiImpl extends AbstractXdagLifecycle implements XdagApi {
             ECKeyPair key = kernel.getWallet().getDefKey();
             byte[] sender = toBytesAddress(key).toArray();
             UInt64 nonce = kernel.getAddressStore().getTxQuantity(sender).add(UInt64.ONE);
-            long gasLimit = gas == null || gas.isBlank() ? engine.getMaxGasLimit() : Long.parseLong(gas.trim());
+            long gasLimit = parseGasLimit(gas, engine);
             long price = parseGasPrice(gasPrice, engine);
-            long nativeValue = value == null || value.isBlank() ? 0L : XrcEngine.parseNative(value).longValueExact();
+            long nativeValue = parseCallValue(value);
             XrcService.Submission submission = service.call(key, nonce, contract,
                     dataHex == null || dataHex.isBlank() ? new byte[0]
                             : parseHexParameter(dataHex, "call data").toArray(),
@@ -1276,17 +1281,37 @@ public class XdagApiImpl extends AbstractXdagLifecycle implements XdagApi {
         }
     }
 
-    /**
-     * A blank or non-positive gas price means "use the node's suggested price". Zero can never
-     * be a valid bid because the base fee is positive, so callers that pass a default of "0"
-     * must not have their transaction rejected.
-     */
+    private static long parseCallValue(String value) {
+        try {
+            long amount = XrcEngine.parseNative(value).longValueExact();
+            if (amount < 0) {
+                throw JsonRpcException.invalidParams("value must be non-negative");
+            }
+            return amount;
+        } catch (NumberFormatException | ArithmeticException e) {
+            throw JsonRpcException.invalidParams("invalid native value");
+        }
+    }
+
+    private static long parseGasLimit(String gas, XrcEngine engine) {
+        try {
+            return gas == null || gas.isBlank() ? engine.getMaxGasLimit() : Long.parseLong(gas.trim());
+        } catch (NumberFormatException e) {
+            throw JsonRpcException.invalidParams("invalid gas limit");
+        }
+    }
+
+    /** A blank or non-positive gas price uses the node's suggested price. */
     private static long parseGasPrice(String gasPrice, XrcEngine engine) {
         if (gasPrice == null || gasPrice.isBlank()) {
             return engine.getSuggestedGasPrice();
         }
-        long price = Long.parseLong(gasPrice.trim());
-        return price <= 0 ? engine.getSuggestedGasPrice() : price;
+        try {
+            long price = Long.parseLong(gasPrice.trim());
+            return price <= 0 ? engine.getSuggestedGasPrice() : price;
+        } catch (NumberFormatException e) {
+            throw JsonRpcException.invalidParams("invalid gas price");
+        }
     }
 
     @Override

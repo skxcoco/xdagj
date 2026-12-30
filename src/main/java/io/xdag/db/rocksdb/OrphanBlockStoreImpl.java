@@ -26,8 +26,10 @@ package io.xdag.db.rocksdb;
 
 import com.google.common.primitives.UnsignedBytes;
 import io.xdag.Kernel;
+import io.xdag.config.Constants;
 import io.xdag.core.*;
 import io.xdag.db.OrphanBlockStore;
+import io.xdag.utils.BasicUtils;
 import io.xdag.utils.BytesUtils;
 import io.xdag.xrc.XrcConstants;
 import io.xdag.xrc.XrcEngine;
@@ -67,11 +69,6 @@ public class OrphanBlockStoreImpl implements OrphanBlockStore {
 
     private final Map<String, Queue<OrphanMeta>> accountTxMap = new ConcurrentHashMap<>();
 
-    private final Queue<CandidateEntry> candidateQueue = new PriorityBlockingQueue<>(20, Comparator
-            .comparingLong((CandidateEntry e) -> -e.meta.fee)
-            .thenComparingLong(e -> e.meta.time)
-            .thenComparing(e -> e.meta.hashlow.toArray(), UnsignedBytes.lexicographicalComparator()));
-
     private final Map<Bytes, Long> orphanInsertTimeMap = new ConcurrentHashMap<>();
 
     private final Map<String, Queue<OrphanMeta>> vipTxMap = new ConcurrentHashMap<>();
@@ -105,7 +102,7 @@ public class OrphanBlockStoreImpl implements OrphanBlockStore {
         linkQueue.clear();
         mtxQueue.clear();
         accountTxMap.clear();
-        candidateQueue.clear();
+        accountNonce.clear();
         orphanInsertTimeMap.clear();
         vipTxMap.clear();
         mainRef.clear();
@@ -353,6 +350,10 @@ public class OrphanBlockStoreImpl implements OrphanBlockStore {
         // XrcConstants.MAX_PAYLOAD_CHUNKS_PER_BLOCK payload chunks worth of XRC transactions.
         // Transactions that do not fit stay queued for the next block instead of being dropped.
         PackingBudget budget = new PackingBudget();
+        Queue<CandidateEntry> candidateQueue = new PriorityQueue<>(Comparator
+                .comparingLong((CandidateEntry e) -> -e.bid)
+                .thenComparingLong(e -> e.meta.time)
+                .thenComparing(e -> e.meta.hashlow.toArray(), UnsignedBytes.lexicographicalComparator()));
 
         if (!mainRef.isEmpty() && (isMain || mainRef.size() >= 9)) {
             Iterator<OrphanMeta> it = mainRef.iterator();
@@ -368,9 +369,11 @@ public class OrphanBlockStoreImpl implements OrphanBlockStore {
         }
         if (isMain && !vipTxMap.isEmpty()) {
             long remain = 0;
-            candidateQueue.clear();
             for (Map.Entry<String, Queue<OrphanMeta>> entry : vipTxMap.entrySet()) {
-                if (entry.getValue().peek() != null) candidateQueue.offer(new CandidateEntry(entry.getValue().peek(), entry.getKey(), CandidateEntry.EntryType.ACCOUNT_TX));
+                OrphanMeta head = entry.getValue().peek();
+                if (head != null) {
+                    candidateQueue.offer(budget.candidate(head, entry.getKey()));
+                }
             }
             while (!candidateQueue.isEmpty() && result.size() < totalRequired && remain < 6) {
                 CandidateEntry chosen = candidateQueue.poll();
@@ -388,7 +391,7 @@ public class OrphanBlockStoreImpl implements OrphanBlockStore {
                     vipQueue.poll();
                     if (!vipQueue.isEmpty()) {
                         OrphanMeta next = vipQueue.peek();
-                        if (next.getTime() <= cutoffTime) candidateQueue.offer(new CandidateEntry(next, chosen.accountKey, CandidateEntry.EntryType.ACCOUNT_TX));
+                        if (next.getTime() <= cutoffTime) candidateQueue.offer(budget.candidate(next, chosen.accountKey));
                     } else {
                         vipTxMap.remove(chosen.accountKey);
                         accountNonce.remove(chosen.accountKey);
@@ -399,24 +402,40 @@ public class OrphanBlockStoreImpl implements OrphanBlockStore {
 
         long accountTxCount = accountTxMap.values().stream().mapToLong(Queue::size).sum();
         if ((isMain || (accountTxCount + mtxQueue.size()) == 0 || linkQueue.size() >= totalRequired) && !linkQueue.isEmpty()) {
-            while (!linkQueue.isEmpty() && result.size() < totalRequired) {
-                OrphanMeta m = linkQueue.peek();
-                if (m.time > cutoffTime) break;
-                result.add(m);
-                linkQueue.remove(m);
-                orphanInsertTimeMap.remove(Bytes.wrap(getKeyFromMeta(m)));
+            List<OrphanMeta> deferred = new ArrayList<>();
+            try {
+                while (result.size() < totalRequired) {
+                    OrphanMeta m = linkQueue.poll();
+                    if (m == null) break;
+                    if (m.time > cutoffTime) {
+                        deferred.add(m);
+                        break;
+                    }
+                    if (!budget.tryConsume(m)) {
+                        deferred.add(m);
+                        continue;
+                    }
+                    result.add(m);
+                    orphanInsertTimeMap.remove(Bytes.wrap(getKeyFromMeta(m)));
+                }
+            } finally {
+                linkQueue.addAll(deferred);
             }
             return result;
         }
 
         if ((!mtxQueue.isEmpty() || accountTxCount != 0) && result.size() < totalRequired) {
             candidateQueue.clear();
-            if (!mtxQueue.isEmpty()) {
-                candidateQueue.offer(new CandidateEntry(mtxQueue.peek(), null, CandidateEntry.EntryType.MTX));
+            OrphanMeta mtx = mtxQueue.peek();
+            if (mtx != null) {
+                candidateQueue.offer(budget.candidate(mtx, null));
             }
             if (!accountTxMap.isEmpty()) {
                 for (Map.Entry<String, Queue<OrphanMeta>> entry : accountTxMap.entrySet()) {
-                    candidateQueue.offer(new CandidateEntry(entry.getValue().peek(), entry.getKey(), CandidateEntry.EntryType.ACCOUNT_TX));
+                    OrphanMeta head = entry.getValue().peek();
+                    if (head != null) {
+                        candidateQueue.offer(budget.candidate(head, entry.getKey()));
+                    }
                 }
             }
 
@@ -429,11 +448,11 @@ public class OrphanBlockStoreImpl implements OrphanBlockStore {
                 }
                 result.add(chosen.meta);
                 orphanInsertTimeMap.remove(Bytes.wrap(getKeyFromMeta(chosen.meta)));
-                if (chosen.type == CandidateEntry.EntryType.MTX) {
+                if (chosen.accountKey == null) {
                     mtxQueue.poll();
                     OrphanMeta next = mtxQueue.peek();
                     if (next != null && next.time <= cutoffTime) {
-                        candidateQueue.offer(new CandidateEntry(next, null, CandidateEntry.EntryType.MTX));
+                        candidateQueue.offer(budget.candidate(next, null));
                     }
                 } else {
                     Queue<OrphanMeta> q = accountTxMap.get(chosen.accountKey);
@@ -442,7 +461,7 @@ public class OrphanBlockStoreImpl implements OrphanBlockStore {
                         if (!q.isEmpty()) {
                             OrphanMeta next = q.peek();
                             if (next.time <= cutoffTime) {
-                                candidateQueue.offer(new CandidateEntry(next, chosen.accountKey, CandidateEntry.EntryType.ACCOUNT_TX));
+                                candidateQueue.offer(budget.candidate(next, chosen.accountKey));
                             }
                         } else {
                             accountTxMap.remove(chosen.accountKey);
@@ -460,37 +479,81 @@ public class OrphanBlockStoreImpl implements OrphanBlockStore {
      * the per-sender payload quota. Non-XRC blocks consume neither.
      */
     private final class PackingBudget {
+        private final XrcEngine engine = kernel == null ? null : kernel.getXrcEngine();
+        private final Blockchain blockchain = kernel == null ? null : kernel.getBlockchain();
+        private final long baseFee = engine == null ? 0 : engine.getBaseFee();
+        private final Set<Bytes32> included = new HashSet<>();
+        private final Set<Bytes> deferredSenders = new HashSet<>();
         private long remainingGas = XrcConstants.BLOCK_GAS_LIMIT;
         private int remainingPayloadChunks = XrcConstants.MAX_PAYLOAD_CHUNKS_PER_BLOCK;
-        private final Map<String, Integer> payloadChunksBySender = new HashMap<>();
+        private final Map<Bytes, Integer> payloadChunksBySender = new HashMap<>();
+
+        private CandidateEntry candidate(OrphanMeta meta, String accountKey) {
+            long bid = meta.fee;
+            if (accountKey != null && engine != null && blockchain != null && engine.isEnabled()) {
+                Block block = blockchain.getBlockByHash(meta.hashlow, true);
+                if (block != null && engine.isXrcTransaction(block)) {
+                    bid = engine.gasBidNative(block, baseFee);
+                }
+            }
+            return new CandidateEntry(meta, accountKey, bid);
+        }
 
         private boolean tryConsume(OrphanMeta meta) {
-            if (!meta.isTx || kernel == null) {
-                return true;
-            }
-            XrcEngine engine = kernel.getXrcEngine();
-            Blockchain blockchain = kernel.getBlockchain();
             if (engine == null || blockchain == null || !engine.isEnabled()) {
                 return true;
             }
-            // After a restart the validation cache is cold. BlockInfo alone lacks the inputs,
-            // nonce and payload reference needed to distinguish XRC from a legacy XRC1 memo.
-            Block block = blockchain.getBlockByHash(meta.hashlow, true);
-            if (block == null || !engine.isXrcTransaction(block)) {
-                return true;
-            }
-            long gas = engine.gasLimitOf(block);
-            XrcRemark remark = XrcRemark.parse(block.getInfo().getRemark());
-            int chunks = remark.getChunkCount();
-            String sender = Hex.toHexString(meta.address);
-            int used = payloadChunksBySender.getOrDefault(sender, 0);
-            if (gas > remainingGas || chunks > remainingPayloadChunks
-                    || used + chunks > XrcConstants.MAX_PAYLOAD_CHUNKS_PER_ADDRESS) {
+            // A sender can have transactions in mainRef, VIP and regular queues. Once a
+            // nonce doesn't fit, none of its successors can execute in this selection.
+            if (meta.isTx && deferredSenders.contains(Bytes.wrap(meta.address))) {
                 return false;
             }
+            if (meta.isTx) {
+                Block root = blockchain.getBlockByHash(meta.hashlow, true);
+                if (root == null || !engine.isXrcTransaction(root)) {
+                    return true;
+                }
+            }
+            // A link block applies its entire unconfirmed subgraph. Stage the reservation so a
+            // deferred link consumes nothing, and shared descendants are counted only once.
+            Set<Bytes32> visited = new HashSet<>();
+            Deque<Bytes32> pending = new ArrayDeque<>();
+            pending.push(meta.hashlow);
+            long gas = 0;
+            int chunks = 0;
+            Map<Bytes, Integer> bySender = new HashMap<>();
+            while (!pending.isEmpty()) {
+                Bytes32 hash = pending.pop();
+                if (included.contains(hash) || !visited.add(hash)) continue;
+                Block block = blockchain.getBlockByHash(hash, true);
+                if (block == null || (block.getInfo().getFlags() & Constants.BI_MAIN_REF) != 0) continue;
+                if (!engine.isXrcTransaction(block)) {
+                    if (block.getLinks() != null) {
+                        for (Address link : block.getLinks()) {
+                            if (!link.getIsAddress()) pending.push(link.getAddress());
+                        }
+                    }
+                    continue;
+                }
+                gas += engine.gasLimitOf(block);
+                int count = XrcRemark.parse(block.getInfo().getRemark()).getChunkCount();
+                chunks += count;
+                Bytes sender = hash.equals(meta.hashlow) ? Bytes.wrap(meta.address)
+                        : BasicUtils.hash2byte(block.getInputs().getFirst().getAddress());
+                if (deferredSenders.contains(sender)) {
+                    return false;
+                }
+                int used = bySender.merge(sender, count, Integer::sum) + payloadChunksBySender.getOrDefault(sender, 0);
+                if (gas > remainingGas || chunks > remainingPayloadChunks
+                        || used > XrcConstants.MAX_PAYLOAD_CHUNKS_PER_ADDRESS) {
+                    deferredSenders.add(sender);
+                    return false;
+                }
+            }
+            included.addAll(visited);
             remainingGas -= gas;
             remainingPayloadChunks -= chunks;
-            payloadChunksBySender.put(sender, used + chunks);
+            bySender.forEach((sender, count) -> payloadChunksBySender.merge(sender, count, Integer::sum));
             return true;
         }
     }
@@ -554,19 +617,6 @@ public class OrphanBlockStoreImpl implements OrphanBlockStore {
 
     }
 
-    @Getter
-    public static class CandidateEntry {
-        public enum EntryType {ACCOUNT_TX, MTX}
-
-        public final OrphanMeta meta;
-        public final String accountKey;
-        public final EntryType type;
-
-        public CandidateEntry(OrphanMeta meta, String accountKey, EntryType type) {
-            this.meta = meta;
-            this.accountKey = accountKey;
-            this.type = type;
-        }
-    }
+    private record CandidateEntry(OrphanMeta meta, String accountKey, long bid) {}
 
 }

@@ -257,13 +257,11 @@ public class JsonRequestHandler implements JsonRpcRequestHandler {
                 }
                 case "xdag_gasPrice" -> xdagApi.xdag_gasPrice();
                 case "xdag_estimateContractGas" -> {
-                    if (params == null || params.length < 2 || params[1] == null
-                            || params[1].toString().trim().isEmpty()) {
-                        throw JsonRpcException.invalidParams("Missing contract address parameter");
+                    if (params == null || params.length < 2) {
+                        throw JsonRpcException.invalidParams("Missing destination parameter");
                     }
                     yield xdagApi.xdag_estimateContractGas(
-                            params[0] == null ? null : params[0].toString(),
-                            params[1] == null ? null : params[1].toString(),
+                            optionalString(params, 0), optionalString(params, 1),
                             params.length > 2 && params[2] != null ? params[2].toString() : "",
                             params.length > 3 && params[3] != null ? params[3].toString() : "0");
                 }

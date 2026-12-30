@@ -235,7 +235,7 @@ public class EVMXrcFixesTest extends TestBase {
     // XRC-07: no System.exit may remain anywhere in the EVM sources.
     @Test
     public void testEvmSourcesDoNotCallSystemExit() throws IOException {
-        Path evmSourceDir = Paths.get("src/main/java/io/xdag/evm");
+        Path evmSourceDir = Paths.get(System.getProperty("basedir", "."), "src/main/java/io/xdag/evm");
         assertTrue("EVM source directory not found: " + evmSourceDir.toAbsolutePath(),
                 Files.isDirectory(evmSourceDir));
 

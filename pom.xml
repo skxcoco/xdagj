@@ -102,6 +102,8 @@
                 <artifactId>maven-surefire-plugin</artifactId>
                 <version>3.5.3</version>
                 <configuration>
+                    <!-- Legacy tests create and delete wallets relative to the process directory. -->
+                    <workingDirectory>${project.build.directory}/test-work</workingDirectory>
                     <!-- Test databases are large. Keep temporary files next to the build output
                          instead of a small system /tmp (often a tmpfs). -->
                     <argLine>-javaagent:${project.build.directory}/agents/byte-buddy-agent.jar -Xmx2048m -Djava.io.tmpdir=${project.build.directory}</argLine>
